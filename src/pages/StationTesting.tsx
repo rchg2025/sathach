@@ -1,6 +1,6 @@
 import { useEffect, useState, useMemo, useCallback } from 'react';
 import axios from 'axios';
-import { Play, Car, CheckCircle, UserX, Scan, RefreshCw } from 'lucide-react';
+import { Play, Car, CheckCircle, UserX, Scan } from 'lucide-react';
 import { Html5Qrcode } from 'html5-qrcode';
 import toast from 'react-hot-toast';
 import Select from 'react-select';
@@ -36,8 +36,6 @@ const StationTesting = () => {
   const [filterStatus, setFilterStatus] = useState('ALL');
   const [filterDate, setFilterDate] = useState(() => getLocalDateString());
   const [currentPage, setCurrentPage] = useState(1);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [lastUpdated, setLastUpdated] = useState('');
   const itemsPerPage = 10;
 
   const displayedTestTypes = useMemo(
@@ -64,9 +62,8 @@ const StationTesting = () => {
       });
   }, []);
 
-  const fetchStudentsData = useCallback(async (currentUser: any, date: string, showError = false, manual = false) => {
+  const fetchStudentsData = useCallback(async (currentUser: any, date: string, showError = false) => {
     if (!currentUser?.id) return;
-    if (manual) setIsRefreshing(true);
     try {
       const queryDate = date ? date : 'ALL';
       const studentsRes = await axios.get(
@@ -74,12 +71,9 @@ const StationTesting = () => {
       );
       setStudents(studentsRes.data.students || []);
       setAssignments(studentsRes.data.assignments || []);
-      setLastUpdated(new Date().toLocaleTimeString('vi-VN', { hour12: false }));
     } catch (e) {
       console.error(e);
       if (showError) toast.error('Lỗi lấy dữ liệu');
-    } finally {
-      if (manual) setIsRefreshing(false);
     }
   }, []);
 
@@ -516,26 +510,10 @@ const StationTesting = () => {
   return (
     <AdminLayout user={user}>
       <div className="container">
-        <div className="flex justify-between items-center mb-4" style={{ flexWrap: 'wrap', gap: '0.75rem' }}>
+        <div className="flex justify-between items-center mb-4">
           <h2 style={{ margin: 0 }}>
             Danh sách Sát hạch {(user?.role === 'STATION_MANAGER' || user?.username === 'quantri') ? '(Trưởng trạm)' : (user?.role === 'EXAMINER' || user?.username === 'quantri') ? '(Giám khảo)' : ''}
           </h2>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            {lastUpdated && (
-              <span className="text-muted" style={{ fontSize: '0.82rem' }}>
-                Cập nhật: {lastUpdated}
-              </span>
-            )}
-            <button
-              className="btn btn-light btn-sm"
-              onClick={() => user?.id && fetchStudentsData(user, filterDate, true, true)}
-              disabled={isRefreshing}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', border: '1px solid var(--border)' }}
-            >
-              <RefreshCw size={14} className={isRefreshing ? 'animate-spin' : ''} />
-              Làm mới
-            </button>
-          </div>
         </div>
         
         <div className="card" style={{ padding: '0' }}>

@@ -6,7 +6,7 @@ import { formatDateTimeDisplay, formatDateDisplay, formatDateWithDayOfWeek } fro
 import AdminLayout from '../components/AdminLayout';
 import ConfirmModal from '../components/ConfirmModal';
 import { removeAccents } from '../utils/stringUtils';
-import { Calendar, MapPin, Clock, CheckCircle, XCircle, Car, Map, List, Grid, Download, Search, Filter, ClipboardList, Edit, Trash2, Printer, RotateCcw, Info, RefreshCw } from 'lucide-react';
+import { Calendar, MapPin, Clock, CheckCircle, XCircle, Car, Map, List, Grid, Download, Search, Filter, ClipboardList, Edit, Trash2, Printer, RotateCcw, Info } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import Select from 'react-select';
 import { useLocation } from 'react-router-dom';
@@ -70,8 +70,6 @@ const TrainingRegistration = () => {
   const [filterToDate, setFilterToDate] = useState(queryParams.get('toDate') || queryParams.get('date') || '');
   const [filterUserId, setFilterUserId] = useState(queryParams.get('userId') || '');
   const [filterGround, setFilterGround] = useState(initialGround);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [lastUpdated, setLastUpdated] = useState('');
 
   const [printingRegistrations, setPrintingRegistrations] = useState<any[]>([]);
 
@@ -108,10 +106,9 @@ const TrainingRegistration = () => {
   const isAdmin = user.role === 'ADMIN' || user.role === 'MANAGER';
   const isSuperAdmin = user.role === 'ADMIN' || user.username === 'quantri' || user.email === 'nguyenluyen@nsg.edu.vn';
 
-  const fetchData = useCallback(async (isAutoRefresh = false, manual = false) => {
+  const fetchData = useCallback(async (isAutoRefresh = false) => {
     try {
-      if (!isAutoRefresh && !manual) setLoading(true);
-      if (manual) setIsRefreshing(true);
+      if (!isAutoRefresh) setLoading(true);
       const upcomingParam = viewMode === 'GRID' ? '?upcomingOnly=true' : '';
       const [sessionsRes, myRegRes] = await Promise.all([
         axios.get(`${API_BASE_URL}/api/training-registrations/sessions${upcomingParam}`),
@@ -159,13 +156,11 @@ const TrainingRegistration = () => {
       setSessions(upcomingSessions);
       setAllSessions(sessionsRes.data);
       setMyRegistrations(myRegRes.data);
-      setLastUpdated(new Date().toLocaleTimeString('vi-VN', { hour12: false }));
     } catch (err) {
       console.error(err);
       if (!isAutoRefresh) toast.error('Không thể tải danh sách đợt tập xe');
     } finally {
-      if (!isAutoRefresh && !manual) setLoading(false);
-      if (manual) setIsRefreshing(false);
+      if (!isAutoRefresh) setLoading(false);
     }
   }, [viewMode, user.id]);
 
@@ -481,22 +476,6 @@ const TrainingRegistration = () => {
           <p className="text-muted" style={{ marginTop: '0.5rem', marginBottom: 0 }}>
             {viewMode === 'GRID' ? 'Chọn các ca tập và xe còn trống để đăng ký' : viewMode === 'LIST' ? 'Danh sách thông tin người đăng ký tập xe' : 'Phân bổ xe thủ công cho người dùng'}
           </p>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-          {lastUpdated && (
-            <span className="text-muted" style={{ fontSize: '0.82rem' }}>
-              Cập nhật: {lastUpdated}
-            </span>
-          )}
-          <button
-            className="btn btn-light btn-sm"
-            onClick={() => fetchData(false, true)}
-            disabled={isRefreshing}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', border: '1px solid var(--border)' }}
-          >
-            <RefreshCw size={14} className={isRefreshing ? 'animate-spin' : ''} />
-            Làm mới
-          </button>
         </div>
       </div>
       

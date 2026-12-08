@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import AdminLayout from '../components/AdminLayout';
-import { Users, BookOpen, ClipboardList, Shield, RefreshCw } from 'lucide-react';
+import { Users, BookOpen, ClipboardList, Shield } from 'lucide-react';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip, BarChart, Bar, XAxis, YAxis, CartesianGrid } from 'recharts';
 import axios from 'axios';
 import { API_BASE_URL } from '../config';
@@ -12,8 +12,6 @@ const COLORS = ['#007bff', '#e6f0fa'];
 const ManagerDashboard = () => {
   const navigate = useNavigate();
   const [user, setUser] = useState<any>(null);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [lastUpdated, setLastUpdated] = useState<string>('');
   const [stats, setStats] = useState<any>({
     totalStudents: 0,
     totalCourses: 0,
@@ -26,16 +24,12 @@ const ManagerDashboard = () => {
     traffic: []
   });
 
-  const fetchStats = useCallback(async (manual = false) => {
-    if (manual) setIsRefreshing(true);
+  const fetchStats = useCallback(async () => {
     try {
       const res = await axios.get(`${API_BASE_URL}/api/manager/dashboard/stats`);
       setStats(res.data);
-      setLastUpdated(new Date().toLocaleTimeString('vi-VN', { hour12: false }));
     } catch (err) {
       console.error('Error fetching stats:', err);
-    } finally {
-      if (manual) setIsRefreshing(false);
     }
   }, []);
 
@@ -48,7 +42,7 @@ const ManagerDashboard = () => {
     }
   }, [navigate]);
 
-  useSmartPolling(() => fetchStats(false), {
+  useSmartPolling(fetchStats, {
     enabled: Boolean(user),
     intervalMs: 15000,
     fetchOnMount: true,
@@ -59,25 +53,7 @@ const ManagerDashboard = () => {
 
   return (
     <AdminLayout user={user}>
-      <div className="flex justify-between items-center mb-4" style={{ flexWrap: 'wrap', gap: '0.75rem' }}>
-        <h2 style={{ margin: 0, fontWeight: 600 }}>Bảng điều khiển</h2>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-          {lastUpdated && (
-            <span className="text-muted" style={{ fontSize: '0.82rem' }}>
-              Cập nhật: {lastUpdated}
-            </span>
-          )}
-          <button
-            className="btn btn-light btn-sm"
-            onClick={() => fetchStats(true)}
-            disabled={isRefreshing}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', border: '1px solid var(--border)' }}
-          >
-            <RefreshCw size={14} className={isRefreshing ? 'animate-spin' : ''} />
-            Làm mới
-          </button>
-        </div>
-      </div>
+      <h2 style={{ marginBottom: '1.5rem', fontWeight: 600 }}>Bảng điều khiển</h2>
 
       {/* 4 Summary Cards */}
       <div className="dashboard-grid grid-cols-4 mb-4">
