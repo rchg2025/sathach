@@ -59,9 +59,16 @@ echo "⚡ 4. Updating DB indexes & Reloading on VPS..."
 echo "=========================================="
 ssh -F /dev/null -i $SSH_KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null $VPS_USER@$VPS_HOST << 'REMOTE_EXEC'
 cd /var/www/sathach
-echo "Syncing Prisma schema indexes & client..."
-npx prisma db push --skip-generate
-npx prisma generate
+NEW_SCHEMA_HASH=$(sha256sum prisma/schema.prisma | awk '{print $1}')
+OLD_SCHEMA_HASH=$(cat .schema.sha256 2>/dev/null || echo "")
+if [ "$NEW_SCHEMA_HASH" != "$OLD_SCHEMA_HASH" ]; then
+  echo "Schema changed, syncing Prisma indexes & client..."
+  CHECKPOINT_DISABLE=1 PRISMA_HIDE_UPDATE_MESSAGE=1 timeout 60 ./node_modules/.bin/prisma db push --skip-generate
+  CHECKPOINT_DISABLE=1 PRISMA_HIDE_UPDATE_MESSAGE=1 timeout 60 ./node_modules/.bin/prisma generate
+  echo "$NEW_SCHEMA_HASH" > .schema.sha256
+else
+  echo "Prisma schema unchanged, skipping db push."
+fi
 echo "Restarting sathach.service..."
 systemctl restart sathach
 sleep 2
