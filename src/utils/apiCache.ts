@@ -5,7 +5,7 @@ let settingsPromise: Promise<any> | null = null;
 
 export const fetchSettingsCached = () => {
   if (!settingsPromise) {
-    settingsPromise = axios.get(`${API_BASE_URL}/api/manager/settings`)
+    settingsPromise = axios.get(`${API_BASE_URL}/api/manager/public-settings`)
       .then(res => res.data)
       .catch(err => {
         settingsPromise = null; // reset on error so it can retry

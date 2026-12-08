@@ -758,6 +758,28 @@ router.delete('/test-types/:id', async (req, res) => {
 
 
 // Settings
+const PUBLIC_SETTING_KEYS = ['seo_title', 'seo_description', 'logo_url', 'og_image_url', 'google_client_id'];
+let publicSettingsCache: { data: Record<string, string>; expiresAt: number } | null = null;
+
+router.get('/public-settings', async (req, res) => {
+  try {
+    if (publicSettingsCache && publicSettingsCache.expiresAt > Date.now()) {
+      res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=120, stale-while-revalidate=300');
+      return res.json(publicSettingsCache.data);
+    }
+    const settings = await prisma.setting.findMany({
+      where: { key: { in: PUBLIC_SETTING_KEYS } }
+    });
+    const settingsMap = settings.reduce((acc: Record<string, string>, setting) => {
+      acc[setting.key] = setting.value;
+      return acc;
+    }, {});
+    publicSettingsCache = { data: settingsMap, expiresAt: Date.now() + 60000 };
+    res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=120, stale-while-revalidate=300');
+    res.json(settingsMap);
+  } catch (error) { res.status(500).json({ error: 'Server error' }); }
+});
+
 router.get('/settings', async (req, res) => {
   try {
     const settings = await prisma.setting.findMany();
@@ -781,6 +803,7 @@ router.post('/settings', async (req, res) => {
       });
     });
     await Promise.all(updatePromises);
+    publicSettingsCache = null;
     invalidateDriveCache();
     res.json({ success: true });
   } catch (error) { res.status(500).json({ error: 'Server error' }); }
@@ -813,17 +836,103 @@ router.post('/test-drive', async (req, res) => {
   }
 });
 
+const DRIVE_IMAGE_CACHE_DIR = '/tmp/sathach-drive-cache';
+const DRIVE_IMAGE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const DRIVE_IMAGE_MAX_FILES = 50;
+
+function pruneDriveImageCache() {
+  try {
+    if (!fs.existsSync(DRIVE_IMAGE_CACHE_DIR)) return;
+    const files = fs.readdirSync(DRIVE_IMAGE_CACHE_DIR)
+      .filter(f => !f.endsWith('.mime') && !f.endsWith('.tmp'))
+      .map(f => {
+        const full = path.join(DRIVE_IMAGE_CACHE_DIR, f);
+        return { name: f, full, mtimeMs: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+    while (files.length > DRIVE_IMAGE_MAX_FILES) {
+      const oldest = files.shift();
+      if (oldest) {
+        try { fs.unlinkSync(oldest.full); } catch { /* ignore */ }
+        try { fs.unlinkSync(`${oldest.full}.mime`); } catch { /* ignore */ }
+      }
+    }
+  } catch { /* ignore cache prune errors */ }
+}
+
 router.get('/drive/image/:fileId', async (req, res) => {
   try {
     const { fileId } = req.params;
+    const safeId = fileId.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!safeId) return res.status(400).send('Invalid fileId');
+
+    const etag = `"drive-${safeId}"`;
+    if (req.headers['if-none-match'] === etag) {
+      return res.status(304).end();
+    }
+
+    const cacheFile = path.join(DRIVE_IMAGE_CACHE_DIR, safeId);
+    const cacheMimeFile = `${cacheFile}.mime`;
+
+    // Serve immediately from local disk cache if fresh (turns ~2.5s Drive fetch into ~2ms)
+    try {
+      if (fs.existsSync(cacheFile)) {
+        const stat = fs.statSync(cacheFile);
+        if (stat.size > 0 && Date.now() - stat.mtimeMs < DRIVE_IMAGE_CACHE_TTL_MS) {
+          const cachedMime = fs.existsSync(cacheMimeFile)
+            ? fs.readFileSync(cacheMimeFile, 'utf8').trim() || 'image/jpeg'
+            : 'image/jpeg';
+          res.setHeader('Content-Type', cachedMime);
+          res.setHeader('Content-Length', String(stat.size));
+          res.setHeader('ETag', etag);
+          res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+          const readStream = fs.createReadStream(cacheFile);
+          readStream.on('error', () => { if (!res.headersSent) res.status(404).end(); else res.end(); });
+          req.on('close', () => { if (!res.writableEnded) readStream.destroy(); });
+          return readStream.pipe(res);
+        }
+      }
+    } catch { /* fall through to Google Drive fetch */ }
+
     const { stream, mimeType } = await getDriveFileStream(fileId);
     
-    // Set headers to cache the image and provide the correct content type
     res.setHeader('Content-Type', mimeType);
-    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+
+    let writeStream: fs.WriteStream | null = null;
+    const tempFile = `${cacheFile}.${Date.now()}.tmp`;
+    try {
+      if (!fs.existsSync(DRIVE_IMAGE_CACHE_DIR)) {
+        fs.mkdirSync(DRIVE_IMAGE_CACHE_DIR, { recursive: true });
+      }
+      writeStream = fs.createWriteStream(tempFile);
+      writeStream.on('finish', () => {
+        try {
+          if (fs.existsSync(tempFile) && fs.statSync(tempFile).size > 0) {
+            fs.renameSync(tempFile, cacheFile);
+            fs.writeFileSync(cacheMimeFile, mimeType);
+            pruneDriveImageCache();
+          } else if (fs.existsSync(tempFile)) {
+            fs.unlinkSync(tempFile);
+          }
+        } catch { /* ignore */ }
+      });
+      writeStream.on('error', () => {
+        try { if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile); } catch { /* ignore */ }
+      });
+      stream.pipe(writeStream);
+    } catch {
+      writeStream = null;
+    }
 
     stream.on('error', (streamErr: any) => {
       console.error('Drive Image Stream Error:', streamErr?.message || streamErr);
+      if (writeStream) {
+        writeStream.destroy();
+        try { if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile); } catch { /* ignore */ }
+      }
       if (!res.headersSent) {
         res.status(502).send('Stream error');
       } else {
@@ -834,6 +943,10 @@ router.get('/drive/image/:fileId', async (req, res) => {
     req.on('close', () => {
       if (!res.writableEnded && typeof stream.destroy === 'function') {
         stream.destroy();
+        if (writeStream) {
+          writeStream.destroy();
+          try { if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile); } catch { /* ignore */ }
+        }
       }
     });
     
