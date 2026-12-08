@@ -3,7 +3,7 @@ import nodemailer from 'nodemailer';
 import prisma from '../_prisma';
 import bcrypt from 'bcryptjs';
 import multer from 'multer';
-import { uploadFileToDrive, testDriveConnection, getDriveFileStream, uploadBackupToDrive, listDriveBackups, downloadDriveBackup, cleanupOldBackups } from '../_utils/drive';
+import { uploadFileToDrive, testDriveConnection, getDriveFileStream, uploadBackupToDrive, listDriveBackups, downloadDriveBackup, cleanupOldBackups, invalidateDriveCache } from '../_utils/drive';
 import { exec } from 'child_process';
 import util from 'util';
 import fs from 'fs';
@@ -11,41 +11,81 @@ import path from 'path';
 
 const execPromise = util.promisify(exec);
 
-const upload = multer({ storage: multer.memoryStorage() });
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 } // 10MB max upload to protect VPS RAM
+});
 
 const router = Router();
+
+let dashboardStatsCache: { data: any; expiresAt: number } | null = null;
+let isBackupInProgress = false;
 
 // Dashboard Stats
 router.get('/dashboard/stats', async (req, res) => {
   try {
-    const totalStudents = await prisma.student.count();
-    const totalCourses = await prisma.course.count();
-    const totalTestTypes = await prisma.testType.count();
-    const activeExaminers = await prisma.user.count({
-      where: { role: 'EXAMINER', isActive: true }
-    });
+    if (dashboardStatsCache && dashboardStatsCache.expiresAt > Date.now()) {
+      return res.json(dashboardStatsCache.data);
+    }
 
-    const passed = await prisma.testResult.count({ where: { status: 'PASSED' } });
-    const failed = await prisma.testResult.count({ where: { status: 'FAILED' } });
+    const [
+      totalStudents,
+      totalCourses,
+      totalTestTypes,
+      activeExaminers,
+      passed,
+      failed,
+      monthlyRows,
+      recentStudentsData,
+      topExaminersData
+    ] = await Promise.all([
+      prisma.student.count(),
+      prisma.course.count(),
+      prisma.testType.count(),
+      prisma.user.count({ where: { role: 'EXAMINER', isActive: true } }),
+      prisma.testResult.count({ where: { status: 'PASSED' } }),
+      prisma.testResult.count({ where: { status: 'FAILED' } }),
+      prisma.$queryRaw<Array<{ m: number; y: number; cnt: number }>>`
+        SELECT
+          EXTRACT(MONTH FROM date_trunc('month', "createdAt"))::int AS m,
+          EXTRACT(YEAR FROM date_trunc('month', "createdAt"))::int AS y,
+          COUNT(*)::int AS cnt
+        FROM "Student"
+        GROUP BY date_trunc('month', "createdAt")
+        ORDER BY date_trunc('month', "createdAt") DESC
+        LIMIT 6
+      `,
+      prisma.testResult.findMany({
+        take: 5,
+        orderBy: { updatedAt: 'desc' },
+        select: {
+          id: true,
+          status: true,
+          endTime: true,
+          updatedAt: true,
+          student: {
+            select: {
+              name: true,
+              courseName: true,
+              course: { select: { name: true } }
+            }
+          }
+        }
+      }),
+      prisma.examProgress.groupBy({
+        by: ['examinerId'],
+        _count: { id: true },
+        orderBy: { _count: { id: 'desc' } },
+        take: 5
+      })
+    ]);
 
-    const allStudents = await prisma.student.findMany({ select: { createdAt: true } });
-    const monthlyData: Record<string, number> = {};
-    allStudents.forEach(s => {
-      const month = s.createdAt.getMonth() + 1;
-      const year = s.createdAt.getFullYear();
-      const monthYear = `Th${month}/${year.toString().slice(2)}`;
-      monthlyData[monthYear] = (monthlyData[monthYear] || 0) + 1;
-    });
-    
-    const traffic = Object.entries(monthlyData).map(([name, value]) => ({ name, value })).slice(-6);
-
-    const recentStudentsData = await prisma.testResult.findMany({
-      take: 5,
-      orderBy: { updatedAt: 'desc' },
-      include: {
-        student: { include: { course: true } }
-      }
-    });
+    const traffic = [...monthlyRows]
+      .reverse()
+      .map(r => ({
+        name: `Th${r.m}/${String(r.y).slice(2)}`,
+        value: Number(r.cnt)
+      }));
 
     const recentStudents = recentStudentsData.map(tr => ({
       id: tr.id,
@@ -55,28 +95,35 @@ router.get('/dashboard/stats', async (req, res) => {
       status: tr.status
     }));
 
-    const topExaminersData = await prisma.examProgress.groupBy({
-      by: ['examinerId'],
-      _count: { id: true },
-      orderBy: { _count: { id: 'desc' } },
-      take: 5
-    });
+    const examinerIds = topExaminersData.map(te => te.examinerId);
+    const [examinerUsers, examinerAssignments] = examinerIds.length > 0
+      ? await Promise.all([
+          prisma.user.findMany({
+            where: { id: { in: examinerIds } },
+            select: { id: true, name: true }
+          }),
+          prisma.testAssignment.findMany({
+            where: { examinerId: { in: examinerIds } },
+            select: {
+              examinerId: true,
+              testType: { select: { name: true } }
+            },
+            distinct: ['examinerId']
+          })
+        ])
+      : [[], []];
 
-    const topExaminers = await Promise.all(topExaminersData.map(async (te) => {
-      const user = await prisma.user.findUnique({ where: { id: te.examinerId } });
-      const assignment = await prisma.testAssignment.findFirst({
-        where: { examinerId: te.examinerId },
-        include: { testType: true }
-      });
-      return {
-        id: te.examinerId,
-        name: user?.name || 'Unknown',
-        gradedCount: te._count.id,
-        testTypeName: assignment?.testType?.name || 'N/A'
-      };
+    const userMap = new Map(examinerUsers.map(u => [u.id, u.name]));
+    const assignmentMap = new Map(examinerAssignments.map(a => [a.examinerId, a.testType?.name]));
+
+    const topExaminers = topExaminersData.map(te => ({
+      id: te.examinerId,
+      name: userMap.get(te.examinerId) || 'Unknown',
+      gradedCount: te._count.id,
+      testTypeName: assignmentMap.get(te.examinerId) || 'N/A'
     }));
 
-    res.json({
+    const payload = {
       totalStudents,
       totalCourses,
       totalTestTypes,
@@ -88,7 +135,10 @@ router.get('/dashboard/stats', async (req, res) => {
       traffic,
       recentStudents,
       topExaminers
-    });
+    };
+
+    dashboardStatsCache = { data: payload, expiresAt: Date.now() + 5000 };
+    res.json(payload);
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'Server error' });
@@ -731,6 +781,7 @@ router.post('/settings', async (req, res) => {
       });
     });
     await Promise.all(updatePromises);
+    invalidateDriveCache();
     res.json({ success: true });
   } catch (error) { res.status(500).json({ error: 'Server error' }); }
 });
@@ -770,12 +821,29 @@ router.get('/drive/image/:fileId', async (req, res) => {
     // Set headers to cache the image and provide the correct content type
     res.setHeader('Content-Type', mimeType);
     res.setHeader('Cache-Control', 'public, max-age=86400');
+
+    stream.on('error', (streamErr: any) => {
+      console.error('Drive Image Stream Error:', streamErr?.message || streamErr);
+      if (!res.headersSent) {
+        res.status(502).send('Stream error');
+      } else {
+        res.end();
+      }
+    });
+
+    req.on('close', () => {
+      if (!res.writableEnded && typeof stream.destroy === 'function') {
+        stream.destroy();
+      }
+    });
     
     // Pipe the stream directly to the response
     stream.pipe(res);
   } catch (error: any) {
     console.error('Drive Image Proxy Error:', error.message);
-    res.status(404).send('Image not found');
+    if (!res.headersSent) {
+      res.status(404).send('Image not found');
+    }
   }
 });
 
@@ -795,10 +863,15 @@ router.post('/backups/create', async (req, res) => {
   if (!['db', 'code', 'all'].includes(type)) {
     return res.status(400).json({ error: 'Loại sao lưu không hợp lệ' });
   }
+  if (isBackupInProgress) {
+    return res.status(429).json({ error: 'Đang có tiến trình sao lưu khác chạy, vui lòng đợi hoàn tất.' });
+  }
 
+  isBackupInProgress = true;
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
   const tmpDir = '/tmp';
   const createdBackups: any[] = [];
+  const tempFilesToClean: string[] = [];
 
   try {
     const dbUrl = process.env.DATABASE_URL || 'postgresql://sathach_user:Sathach2026LocalDB@127.0.0.1:5432/sathach_db';
@@ -807,23 +880,23 @@ router.post('/backups/create', async (req, res) => {
     if (type === 'db' || type === 'all') {
       const dbFileName = `database_backup_${timestamp}.sql`;
       const dbFilePath = path.join(tmpDir, dbFileName);
+      tempFilesToClean.push(dbFilePath);
 
       await execPromise(`pg_dump "${dbUrl}" --no-owner --no-acl --clean --if-exists -f "${dbFilePath}"`);
       const driveFile = await uploadBackupToDrive(dbFilePath, dbFileName, 'application/sql');
       createdBackups.push({ type: 'db', name: dbFileName, ...driveFile });
-      if (fs.existsSync(dbFilePath)) fs.unlinkSync(dbFilePath);
     }
 
     // 2. Codebase backup
     if (type === 'code' || type === 'all') {
       const codeFileName = `code_backup_${timestamp}.tar.gz`;
       const codeFilePath = path.join(tmpDir, codeFileName);
+      tempFilesToClean.push(codeFilePath);
       const appRoot = process.cwd();
 
-      await execPromise(`tar --exclude='node_modules' --exclude='.git' --exclude='dist' --exclude='.next' --exclude='*.log' -czf "${codeFilePath}" -C "${appRoot}" .`);
+      await execPromise(`tar --exclude='node_modules' --exclude='.git' --exclude='dist' --exclude='.next' --exclude='*.log' --exclude='*.sql' --exclude='*.tar.gz' --exclude='prisma/dev.db' -czf "${codeFilePath}" -C "${appRoot}" .`);
       const driveFile = await uploadBackupToDrive(codeFilePath, codeFileName, 'application/gzip');
       createdBackups.push({ type: 'code', name: codeFileName, ...driveFile });
-      if (fs.existsSync(codeFilePath)) fs.unlinkSync(codeFilePath);
     }
 
     // 3. Tự động dọn dẹp các bản sao lưu cũ, chỉ giữ lại số lượng cấu hình (mặc định 10 bản mới nhất)
@@ -840,6 +913,13 @@ router.post('/backups/create', async (req, res) => {
   } catch (error: any) {
     console.error('Create backup error:', error);
     res.status(500).json({ error: error.message || 'Lỗi trong quá trình tạo bản sao lưu' });
+  } finally {
+    isBackupInProgress = false;
+    for (const filePath of tempFilesToClean) {
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch { /* ignore cleanup error */ }
+    }
   }
 });
 
@@ -857,6 +937,12 @@ router.post('/backups/cleanup', async (req, res) => {
 
 // Trigger auto backup schedule (called by cron or internal timer)
 router.get('/cron/backup', async (req, res) => {
+  if (isBackupInProgress) {
+    return res.json({ skipped: true, message: 'Đang có tiến trình sao lưu khác chạy' });
+  }
+
+  const tempFilesToClean: string[] = [];
+  isBackupInProgress = true;
   try {
     const scheduleSetting = await prisma.setting.findUnique({ where: { key: 'backup_schedule_enabled' } });
     if (scheduleSetting?.value !== 'true') {
@@ -873,18 +959,18 @@ router.get('/cron/backup', async (req, res) => {
     if (type === 'db' || type === 'all') {
       const dbFileName = `database_backup_${timestamp}.sql`;
       const dbFilePath = path.join(tmpDir, dbFileName);
+      tempFilesToClean.push(dbFilePath);
       await execPromise(`pg_dump "${dbUrl}" --no-owner --no-acl --clean --if-exists -f "${dbFilePath}"`);
       await uploadBackupToDrive(dbFilePath, dbFileName, 'application/sql');
-      if (fs.existsSync(dbFilePath)) fs.unlinkSync(dbFilePath);
     }
 
     if (type === 'code' || type === 'all') {
       const codeFileName = `code_backup_${timestamp}.tar.gz`;
       const codeFilePath = path.join(tmpDir, codeFileName);
+      tempFilesToClean.push(codeFilePath);
       const appRoot = process.cwd();
-      await execPromise(`tar --exclude='node_modules' --exclude='.git' --exclude='dist' --exclude='.next' --exclude='*.log' -czf "${codeFilePath}" -C "${appRoot}" .`);
+      await execPromise(`tar --exclude='node_modules' --exclude='.git' --exclude='dist' --exclude='.next' --exclude='*.log' --exclude='*.sql' --exclude='*.tar.gz' --exclude='prisma/dev.db' -czf "${codeFilePath}" -C "${appRoot}" .`);
       await uploadBackupToDrive(codeFilePath, codeFileName, 'application/gzip');
-      if (fs.existsSync(codeFilePath)) fs.unlinkSync(codeFilePath);
     }
 
     const maxBackupsSetting = await prisma.setting.findUnique({ where: { key: 'backup_max_keep' } });
@@ -901,6 +987,13 @@ router.get('/cron/backup', async (req, res) => {
   } catch (error: any) {
     console.error('Cron backup error:', error);
     res.status(500).json({ error: error.message || 'Lỗi khi chạy cron sao lưu tự động' });
+  } finally {
+    isBackupInProgress = false;
+    for (const filePath of tempFilesToClean) {
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch { /* ignore cleanup error */ }
+    }
   }
 });
 
@@ -945,9 +1038,20 @@ router.get('/students', async (req, res) => {
     const students = await prisma.student.findMany({
       orderBy: { id: 'desc' },
       include: {
-        course: true,
+        course: { select: { id: true, name: true } },
         teacher: { select: { id: true, name: true, username: true } },
-        tuitionInfo: true
+        tuitionInfo: {
+          select: {
+            id: true,
+            transmissionType: true,
+            scheduleType: true,
+            tuitionAmount: true,
+            teacherSharePercent: true,
+            teacherEarnedAmount: true,
+            isPaid: true,
+            paidAmount: true
+          }
+        }
       }
     });
     res.json(students);
@@ -1133,6 +1237,38 @@ router.post('/students/bulk', async (req, res) => {
   if (!Array.isArray(students)) return res.status(400).json({ error: 'Invalid data format' });
   
   try {
+    // Preload lookup tables to avoid N+1 queries inside the loop
+    const normalizedCccds: string[] = [];
+    const teacherUsernames = new Set<string>();
+    for (const s of students) {
+      if (!s.cccd || !s.name) continue;
+      let cccdStr = String(s.cccd).trim();
+      if (/^\d+$/.test(cccdStr) && cccdStr.length >= 10 && cccdStr.length < 12) {
+        cccdStr = cccdStr.padStart(12, '0');
+      }
+      normalizedCccds.push(cccdStr);
+      if (s.teacherUsername) teacherUsernames.add(String(s.teacherUsername));
+    }
+
+    const [existingStudents, matchingUsers, allTuitionConfigs] = await Promise.all([
+      normalizedCccds.length > 0
+        ? prisma.student.findMany({ where: { cccd: { in: normalizedCccds } } })
+        : [],
+      teacherUsernames.size > 0
+        ? prisma.user.findMany({
+            where: { username: { in: Array.from(teacherUsernames) } },
+            select: { id: true, username: true }
+          })
+        : [],
+      prisma.tuitionFeeConfig.findMany()
+    ]);
+
+    const existingStudentByCccd = new Map(existingStudents.map(st => [st.cccd, st]));
+    const teacherByUsername = new Map(matchingUsers.map(u => [u.username, u.id]));
+    const tuitionConfigMap = new Map(
+      allTuitionConfigs.map(c => [`${c.courseId}_${c.transmissionType}_${c.scheduleType}`, c])
+    );
+
     let imported = 0;
     let skipped = 0;
     for (const s of students) {
@@ -1144,13 +1280,9 @@ router.post('/students/bulk', async (req, res) => {
         cccdStr = cccdStr.padStart(12, '0');
       }
       
-      let existing = await prisma.student.findUnique({ where: { cccd: cccdStr } });
+      const existing = existingStudentByCccd.get(cccdStr);
       const courseId = s.courseId ? Number(s.courseId) : null;
-      let teacherId = null;
-      if (s.teacherUsername) {
-        const t = await prisma.user.findUnique({ where: { username: s.teacherUsername } });
-        if (t) teacherId = t.id;
-      }
+      const teacherId = s.teacherUsername ? (teacherByUsername.get(String(s.teacherUsername)) ?? null) : null;
 
       // Xử lý loại xe & lịch học
       let trans = 'MANUAL';
@@ -1187,12 +1319,7 @@ router.post('/students/bulk', async (req, res) => {
 
         // Upsert tuitionInfo
         const finalCourseId = courseId !== null ? courseId : existing.courseId;
-        let config = null;
-        if (finalCourseId) {
-          config = await prisma.tuitionFeeConfig.findFirst({
-            where: { courseId: finalCourseId, transmissionType: trans, scheduleType: sched }
-          });
-        }
+        const config = finalCourseId ? tuitionConfigMap.get(`${finalCourseId}_${trans}_${sched}`) || null : null;
 
         await prisma.studentTuition.upsert({
           where: { studentId: existing.id },
@@ -1217,12 +1344,7 @@ router.post('/students/bulk', async (req, res) => {
 
         skipped++;
       } else {
-        let config = null;
-        if (courseId) {
-          config = await prisma.tuitionFeeConfig.findFirst({
-            where: { courseId, transmissionType: trans, scheduleType: sched }
-          });
-        }
+        const config = courseId ? tuitionConfigMap.get(`${courseId}_${trans}_${sched}`) || null : null;
 
         await prisma.student.create({
           data: {
@@ -1305,7 +1427,10 @@ router.get('/station/students', async (req, res) => {
       include: { 
         course: true, 
         testResults: {
-          include: { stationManager: true, vehicle: true }
+          include: {
+            stationManager: { select: { id: true, name: true, username: true } },
+            vehicle: { select: { id: true, name: true } }
+          }
         }
       }
     });
@@ -1446,19 +1571,19 @@ router.get('/station/students-v2', async (req, res) => {
     let students = await prisma.student.findMany({
       where: studentWhere,
       include: { 
-        course: true,
+        course: { select: { id: true, name: true } },
         teacher: { select: { id: true, name: true, username: true } },
-        RetakeSession: true,
+        RetakeSession: { select: { id: true, targetCourseId: true } },
         testResults: {
           include: { 
-            stationManager: true, 
-            vehicle: true, 
-            testType: true,
+            stationManager: { select: { id: true, name: true, username: true, role: true } }, 
+            vehicle: { select: { id: true, name: true } }, 
+            testType: { select: { id: true, name: true, passingScore: true, maxScore: true } },
             ...(shouldIncludeScores ? {
               scores: {
                 include: {
                   criterion: {
-                    include: { exam: true }
+                    include: { exam: { select: { id: true, name: true } } }
                   }
                 }
               }
@@ -1468,7 +1593,7 @@ router.get('/station/students-v2', async (req, res) => {
         }
       },
       orderBy: { id: 'desc' },
-      take: 500 // Limit to avoid massive payloads for admin
+      take: 1000 // Raised safely now that lean select removes user password hashes & heavy nested fields
     });
 
     // Removed restrictive filter for STATION_MANAGER so they can see the full list of students in their assigned course
@@ -1695,16 +1820,21 @@ router.post('/station/transfer-score', async (req, res) => {
 router.get('/results', async (req, res) => {
   try {
     const testResults = await prisma.testResult.findMany({
+      take: 500,
       include: {
         student: {
-          include: {
-            course: true
+          select: {
+            id: true,
+            name: true,
+            cccd: true,
+            courseName: true,
+            course: { select: { id: true, name: true } }
           }
         },
-        testType: true,
+        testType: { select: { id: true, name: true, passingScore: true, maxScore: true } },
         progress: {
           include: {
-            exam: true
+            exam: { select: { id: true, name: true } }
           }
         }
       },
@@ -1811,31 +1941,38 @@ router.get('/system-logs', async (req, res) => {
       return res.json([]);
     }
 
-    const users = await prisma.user.findMany({
-      where: { id: { in: userIdsToFetch } },
-      select: {
-        id: true,
-        name: true,
-        username: true,
-        role: true,
-        isOnline: true,
-      }
-    });
+    const [users, latestLogins, latestLogouts] = await Promise.all([
+      prisma.user.findMany({
+        where: { id: { in: userIdsToFetch }, username: { not: 'quantri' } },
+        select: {
+          id: true,
+          name: true,
+          username: true,
+          role: true,
+          isOnline: true,
+        }
+      }),
+      prisma.systemLog.findMany({
+        where: { userId: { in: userIdsToFetch }, action: 'LOGIN' },
+        distinct: ['userId'],
+        orderBy: { createdAt: 'desc' },
+        select: { userId: true, createdAt: true }
+      }),
+      prisma.systemLog.findMany({
+        where: { userId: { in: userIdsToFetch }, action: 'LOGOUT' },
+        distinct: ['userId'],
+        orderBy: { createdAt: 'desc' },
+        select: { userId: true, createdAt: true }
+      })
+    ]);
 
-    const userLogs = await Promise.all(users.map(async u => {
-      const lastLogin = await prisma.systemLog.findFirst({
-        where: { userId: u.id, action: 'LOGIN' },
-        orderBy: { createdAt: 'desc' }
-      });
-      const lastLogout = await prisma.systemLog.findFirst({
-        where: { userId: u.id, action: 'LOGOUT' },
-        orderBy: { createdAt: 'desc' }
-      });
-      return {
-        user: u,
-        lastLoginAt: lastLogin?.createdAt || null,
-        lastLogoutAt: lastLogout?.createdAt || null
-      };
+    const loginMap = new Map(latestLogins.map(l => [l.userId, l.createdAt]));
+    const logoutMap = new Map(latestLogouts.map(l => [l.userId, l.createdAt]));
+
+    const userLogs = users.map(u => ({
+      user: u,
+      lastLoginAt: loginMap.get(u.id) || null,
+      lastLogoutAt: logoutMap.get(u.id) || null
     }));
 
     // Sort users by last login or logout time, newest first
@@ -1845,7 +1982,7 @@ router.get('/system-logs', async (req, res) => {
       return timeB - timeA;
     });
 
-    res.json(userLogs.filter(ul => ul.user.username !== 'quantri'));
+    res.json(userLogs);
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'Server error' });
@@ -1858,123 +1995,144 @@ router.post('/scores/import', async (req, res) => {
 
   const logs: { status: 'success'|'error', message: string, row: any }[] = [];
 
-  for (const row of scores) {
-    try {
-      let { cccd, courseName, testTypeName, remainingScore, errorsText, status } = row;
-      
-      if (!cccd || !courseName || !testTypeName) {
-        logs.push({ status: 'error', message: 'Thiếu CCCD, Khóa đào tạo hoặc Trạm thi', row });
-        continue;
-      }
-      
-      let cccdStr = String(cccd).trim();
-      
-      // Smart padding for CCCD (12 digits). If 10-11 digits, it lost leading zeros in Excel.
-      if (/^\d+$/.test(cccdStr) && cccdStr.length >= 10 && cccdStr.length < 12) {
-         cccdStr = cccdStr.padStart(12, '0');
-      }
-      
-      // Check student
-      let student = await prisma.student.findFirst({
-        where: { cccd: cccdStr }
-      });
+  try {
+    // Preload lookup tables to eliminate per-row DB queries
+    const normalizedCccds = Array.from(
+      new Set(
+        scores
+          .filter(r => r?.cccd)
+          .map(r => {
+            let c = String(r.cccd).trim();
+            if (/^\d+$/.test(c) && c.length >= 10 && c.length < 12) {
+              c = c.padStart(12, '0');
+            }
+            return c;
+          })
+      )
+    );
 
-      if (!student) {
-        logs.push({ status: 'error', message: `CCCD ${String(cccd).trim()} không tồn tại`, row });
-        continue;
-      }
-      
-      const course = await prisma.course.findFirst({
-        where: { name: courseName }
-      });
-      if (!course) {
-        logs.push({ status: 'error', message: `Khóa đào tạo ${courseName} không tồn tại`, row });
-        continue;
-      }
-      
-      // Update student course if needed
-      if (student.courseId !== course.id && student.courseName !== courseName) {
-         await prisma.student.update({
-           where: { id: student.id },
-           data: { courseId: course.id, courseName: course.name }
-         });
-      }
+    const [students, courses, testTypes, exams] = await Promise.all([
+      normalizedCccds.length > 0
+        ? prisma.student.findMany({ where: { cccd: { in: normalizedCccds } } })
+        : [],
+      prisma.course.findMany({ select: { id: true, name: true } }),
+      prisma.testType.findMany(),
+      prisma.exam.findMany({ include: { criteria: true } })
+    ]);
 
-      // Check test type
-      const testType = await prisma.testType.findFirst({
-        where: { name: testTypeName }
-      });
-      if (!testType) {
-        logs.push({ status: 'error', message: `Trạm thi ${testTypeName} không tồn tại`, row });
-        continue;
-      }
+    const studentIds = students.map(s => s.id);
+    const existingResults = studentIds.length > 0
+      ? await prisma.testResult.findMany({
+          where: { studentId: { in: studentIds } },
+          select: { studentId: true, testTypeId: true }
+        })
+      : [];
 
-      // Check if test result already exists
-      const existingResult = await prisma.testResult.findFirst({
-        where: {
-          studentId: student.id, testTypeId: testType.id
-        },
-        orderBy: { createdAt: 'desc' }
-      });
-      if (existingResult) {
-        logs.push({ status: 'error', message: 'Học viên đã có điểm ở Trạm thi này', row });
-        continue;
-      }
+    const studentByCccd = new Map(students.map(s => [s.cccd, s]));
+    const courseByName = new Map(courses.map(c => [c.name, c]));
+    const testTypeByName = new Map(testTypes.map(tt => [tt.name, tt]));
+    const criteriaByTestType = new Map<number, typeof exams[number]['criteria']>();
+    for (const ex of exams) {
+      const list = criteriaByTestType.get(ex.testTypeId) || [];
+      criteriaByTestType.set(ex.testTypeId, list.concat(ex.criteria));
+    }
+    const existingResultKeys = new Set(existingResults.map(er => `${er.studentId}_${er.testTypeId}`));
 
-      // Parse errorsText
-      // Example: "Không xi nhan (x2), Chết máy (x1)"
-      let totalDeduction = 0;
-      const scoreData: any[] = [];
-      
-      if (errorsText && errorsText.trim() !== '') {
-        const exam = await prisma.exam.findFirst({
-          where: { testTypeId: testType.id },
-          include: { criteria: true }
-        });
+    for (const row of scores) {
+      try {
+        const { cccd, courseName, testTypeName, remainingScore, errorsText, status } = row;
         
-        if (exam && exam.criteria.length > 0) {
-          const errorParts = errorsText.split(',').map((p: string) => p.trim()).filter(Boolean);
-          for (const part of errorParts) {
-            // match "Error Name (x2)" or "Error Name"
-            const match = part.match(/^(.*?)(?:\s*\(x(\d+)\))?$/);
-            if (match) {
-              const errName = match[1].trim();
-              const times = match[2] ? parseInt(match[2], 10) : 1;
-              
-              // Find criterion by name (case-insensitive approximation)
-              const criterion = exam.criteria.find(c => c.name.toLowerCase() === errName.toLowerCase());
-              if (criterion) {
-                totalDeduction += criterion.pointsToDeduct * times;
-                scoreData.push({ criterionId: criterion.id, timesDeducted: times });
-              } else {
-                // If we want to strictly require matching:
-                throw new Error(`Lỗi "${errName}" không có trong danh mục lỗi của trạm này`);
+        if (!cccd || !courseName || !testTypeName) {
+          logs.push({ status: 'error', message: 'Thiếu CCCD, Khóa đào tạo hoặc Trạm thi', row });
+          continue;
+        }
+        
+        let cccdStr = String(cccd).trim();
+        
+        // Smart padding for CCCD (12 digits). If 10-11 digits, it lost leading zeros in Excel.
+        if (/^\d+$/.test(cccdStr) && cccdStr.length >= 10 && cccdStr.length < 12) {
+          cccdStr = cccdStr.padStart(12, '0');
+        }
+        
+        const student = studentByCccd.get(cccdStr);
+        if (!student) {
+          logs.push({ status: 'error', message: `CCCD ${String(cccd).trim()} không tồn tại`, row });
+          continue;
+        }
+        
+        const course = courseByName.get(courseName);
+        if (!course) {
+          logs.push({ status: 'error', message: `Khóa đào tạo ${courseName} không tồn tại`, row });
+          continue;
+        }
+        
+        // Update student course if needed
+        if (student.courseId !== course.id && student.courseName !== courseName) {
+          await prisma.student.update({
+            where: { id: student.id },
+            data: { courseId: course.id, courseName: course.name }
+          });
+          student.courseId = course.id;
+          student.courseName = course.name;
+        }
+
+        const testType = testTypeByName.get(testTypeName);
+        if (!testType) {
+          logs.push({ status: 'error', message: `Trạm thi ${testTypeName} không tồn tại`, row });
+          continue;
+        }
+
+        const resultKey = `${student.id}_${testType.id}`;
+        if (existingResultKeys.has(resultKey)) {
+          logs.push({ status: 'error', message: 'Học viên đã có điểm ở Trạm thi này', row });
+          continue;
+        }
+
+        // Parse errorsText
+        let totalDeduction = 0;
+        const scoreData: Array<{ criterionId: number; timesDeducted: number }> = [];
+        
+        if (errorsText && errorsText.trim() !== '') {
+          const allCriteria = criteriaByTestType.get(testType.id) || [];
+          
+          if (allCriteria.length > 0) {
+            const errorParts = errorsText.split(',').map((p: string) => p.trim()).filter(Boolean);
+            for (const part of errorParts) {
+              const match = part.match(/^(.*?)(?:\s*\(x(\d+)\))?$/);
+              if (match) {
+                const errName = match[1].trim();
+                const times = match[2] ? parseInt(match[2], 10) : 1;
+                
+                const criterion = allCriteria.find(c => c.name.toLowerCase() === errName.toLowerCase());
+                if (criterion) {
+                  totalDeduction += criterion.pointsToDeduct * times;
+                  scoreData.push({ criterionId: criterion.id, timesDeducted: times });
+                } else {
+                  throw new Error(`Lỗi "${errName}" không có trong danh mục lỗi của trạm này`);
+                }
               }
             }
-          }
-        } else {
-          if (errorsText.trim() !== '') {
-             throw new Error('Trạm thi này chưa được cấu hình danh sách lỗi');
+          } else {
+            if (errorsText.trim() !== '') {
+              throw new Error('Trạm thi này chưa được cấu hình danh sách lỗi');
+            }
           }
         }
-      }
 
-      let finalScore = remainingScore;
-      if (finalScore === null || finalScore === undefined) {
-        finalScore = testType.maxScore - totalDeduction;
-      }
-      
-      let finalStatus = status;
-      if (!finalStatus) {
-        finalStatus = finalScore >= testType.passingScore ? 'ĐẬU' : 'RỚT';
-      }
-      if (['ĐẬU', 'RỚT', 'VẮNG', 'CHƯA HOÀN THÀNH'].indexOf(finalStatus) === -1) {
-         finalStatus = finalScore >= testType.passingScore ? 'ĐẬU' : 'RỚT';
-      }
+        let finalScore = remainingScore;
+        if (finalScore === null || finalScore === undefined) {
+          finalScore = testType.maxScore - totalDeduction;
+        }
+        
+        let finalStatus = status;
+        if (!finalStatus) {
+          finalStatus = finalScore >= testType.passingScore ? 'ĐẬU' : 'RỚT';
+        }
+        if (['ĐẬU', 'RỚT', 'VẮNG', 'CHƯA HOÀN THÀNH'].indexOf(finalStatus) === -1) {
+          finalStatus = finalScore >= testType.passingScore ? 'ĐẬU' : 'RỚT';
+        }
 
-      // Create TestResult and Scores
-      await prisma.$transaction(async (tx) => {
-        const tr = await tx.testResult.create({
+        await prisma.testResult.create({
           data: {
             studentId: student.id,
             testTypeId: testType.id,
@@ -1982,31 +2140,23 @@ router.post('/scores/import', async (req, res) => {
             status: finalStatus,
             stationManagerId: stationManagerId || null,
             startTime: new Date(),
-            endTime: new Date()
+            endTime: new Date(),
+            ...(scoreData.length > 0 ? { scores: { create: scoreData } } : {})
           }
         });
-        
-        if (scoreData.length > 0) {
-          for (const sd of scoreData) {
-            await tx.score.create({
-              data: {
-                testResultId: tr.id,
-                criterionId: sd.criterionId,
-                timesDeducted: sd.timesDeducted
-              }
-            });
-          }
-        }
-      });
 
-      logs.push({ status: 'success', message: `Import thành công (${finalScore}đ - ${finalStatus})`, row });
-
-    } catch (e: any) {
-      logs.push({ status: 'error', message: e.message || 'Lỗi không xác định', row });
+        existingResultKeys.add(resultKey);
+        logs.push({ status: 'success', message: `Import thành công (${finalScore}đ - ${finalStatus})`, row });
+      } catch (e: any) {
+        logs.push({ status: 'error', message: e.message || 'Lỗi không xác định', row });
+      }
     }
-  }
 
-  res.json({ logs });
+    res.json({ logs });
+  } catch (error) {
+    console.error('Score import error:', error);
+    res.status(500).json({ error: 'Lỗi server khi import điểm' });
+  }
 });
 
 
@@ -2355,16 +2505,17 @@ router.get('/examiner-records', async (req, res) => {
 
     const progresses = await prisma.examProgress.findMany({
       where: progressWhere,
+      take: 1000,
       include: {
-        examiner: true,
-        exam: true,
+        examiner: { select: { id: true, name: true, username: true, role: true } },
+        exam: { select: { id: true, name: true, testTypeId: true } },
         testResult: {
           include: {
             student: {
-              include: { course: true }
+              include: { course: { select: { id: true, name: true } } }
             },
-            testType: true,
-            vehicle: true,
+            testType: { select: { id: true, name: true, passingScore: true, maxScore: true } },
+            vehicle: { select: { id: true, name: true } },
             scores: {
               include: {
                 criterion: true

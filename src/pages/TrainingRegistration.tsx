@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { API_BASE_URL } from '../config';
@@ -6,11 +6,13 @@ import { formatDateTimeDisplay, formatDateDisplay, formatDateWithDayOfWeek } fro
 import AdminLayout from '../components/AdminLayout';
 import ConfirmModal from '../components/ConfirmModal';
 import { removeAccents } from '../utils/stringUtils';
-import { Calendar, MapPin, Clock, CheckCircle, XCircle, Car, Map, List, Grid, Download, Search, Filter, ClipboardList, Edit, Trash2, Printer, RotateCcw, Info } from 'lucide-react';
+import { Calendar, MapPin, Clock, CheckCircle, XCircle, Car, Map, List, Grid, Download, Search, Filter, ClipboardList, Edit, Trash2, Printer, RotateCcw, Info, RefreshCw } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import Select from 'react-select';
 import { useLocation } from 'react-router-dom';
 import { Pagination } from '../components/Pagination';
+import { useDebounce } from '../hooks/useDebounce';
+import { useSmartPolling } from '../hooks/useSmartPolling';
 
 const CountdownTimer = ({ targetDate }: { targetDate: Date }) => {
   const [timeLeft, setTimeLeft] = useState('');
@@ -63,10 +65,13 @@ const TrainingRegistration = () => {
   const [viewMode, setViewMode] = useState<'GRID' | 'LIST' | 'ALLOCATE'>(initialViewMode);
   const [editModal, setEditModal] = useState<any>({ isOpen: false, reg: null, newVehicle: '' });
   const [searchTerm, setSearchTerm] = useState('');
+  const debouncedSearchTerm = useDebounce(searchTerm, 200);
   const [filterFromDate, setFilterFromDate] = useState(queryParams.get('fromDate') || queryParams.get('date') || '');
   const [filterToDate, setFilterToDate] = useState(queryParams.get('toDate') || queryParams.get('date') || '');
   const [filterUserId, setFilterUserId] = useState(queryParams.get('userId') || '');
   const [filterGround, setFilterGround] = useState(initialGround);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState('');
 
   const [printingRegistrations, setPrintingRegistrations] = useState<any[]>([]);
 
@@ -103,11 +108,13 @@ const TrainingRegistration = () => {
   const isAdmin = user.role === 'ADMIN' || user.role === 'MANAGER';
   const isSuperAdmin = user.role === 'ADMIN' || user.username === 'quantri' || user.email === 'nguyenluyen@nsg.edu.vn';
 
-  const fetchData = async (isAutoRefresh = false) => {
+  const fetchData = useCallback(async (isAutoRefresh = false, manual = false) => {
     try {
-      if (!isAutoRefresh) setLoading(true);
+      if (!isAutoRefresh && !manual) setLoading(true);
+      if (manual) setIsRefreshing(true);
+      const upcomingParam = viewMode === 'GRID' ? '?upcomingOnly=true' : '';
       const [sessionsRes, myRegRes] = await Promise.all([
-        axios.get(`${API_BASE_URL}/api/training-registrations/sessions`),
+        axios.get(`${API_BASE_URL}/api/training-registrations/sessions${upcomingParam}`),
         axios.get(`${API_BASE_URL}/api/training-registrations/my-registrations?userId=${user.id}`)
       ]);
       
@@ -152,15 +159,17 @@ const TrainingRegistration = () => {
       setSessions(upcomingSessions);
       setAllSessions(sessionsRes.data);
       setMyRegistrations(myRegRes.data);
+      setLastUpdated(new Date().toLocaleTimeString('vi-VN', { hour12: false }));
     } catch (err) {
       console.error(err);
       if (!isAutoRefresh) toast.error('Không thể tải danh sách đợt tập xe');
     } finally {
-      if (!isAutoRefresh) setLoading(false);
+      if (!isAutoRefresh && !manual) setLoading(false);
+      if (manual) setIsRefreshing(false);
     }
-  };
+  }, [viewMode, user.id]);
 
-  const fetchUsers = async () => {
+  const fetchUsers = useCallback(async () => {
     try {
       const res = await axios.get(`${API_BASE_URL}/api/manager/users`);
       setUsers(res.data);
@@ -168,22 +177,27 @@ const TrainingRegistration = () => {
       console.error(err);
       toast.error('Không thể tải danh sách người dùng');
     }
-  };
+  }, []);
 
   useEffect(() => {
     if ((viewMode === 'ALLOCATE' || viewMode === 'LIST') && users.length === 0) {
       fetchUsers();
     }
-  }, [viewMode]);
+  }, [viewMode, users.length, fetchUsers]);
 
   useEffect(() => {
     fetchData();
-    // Auto-refresh data every 5 seconds to keep data synced with other users
-    const interval = setInterval(() => {
-      fetchData(true);
-    }, 5000);
-    return () => clearInterval(interval);
-  }, []);
+  }, [fetchData]);
+
+  useSmartPolling(
+    () => fetchData(true),
+    {
+      enabled: Boolean(user?.id),
+      intervalMs: 15000,
+      fetchOnMount: false,
+      fetchOnFocus: true
+    }
+  );
 
   const handleRegister = (sessionId: number, vehicle: string) => {
     const targetSession = sessions.find(s => s.id === sessionId);
@@ -278,88 +292,94 @@ const TrainingRegistration = () => {
     }, 150);
   };
 
-  // Prepare data for Admin LIST view
-  const allRegistrations = allSessions.flatMap(session => 
-    (session.registrations || []).map((reg: any) => ({
-      ...reg,
-      session
-    }))
-  );
+  // Prepare data for Admin LIST view (memoized)
+  const allRegistrations = useMemo(() => {
+    return allSessions.flatMap(session => 
+      (session.registrations || []).map((reg: any) => ({
+        ...reg,
+        session
+      }))
+    );
+  }, [allSessions]);
 
-  const userOptions: any[] = users.length > 0 ? users : Object.values(
-    allRegistrations.reduce((acc: any, r: any) => {
-      if (r.user && !acc[r.user.id]) {
-        acc[r.user.id] = r.user;
+  const userOptions: any[] = useMemo(() => {
+    return users.length > 0 ? users : Object.values(
+      allRegistrations.reduce((acc: any, r: any) => {
+        if (r.user && !acc[r.user.id]) {
+          acc[r.user.id] = r.user;
+        }
+        return acc;
+      }, {})
+    );
+  }, [users, allRegistrations]);
+
+  const filteredRegistrations = useMemo(() => {
+    return allRegistrations.filter((reg: any) => {
+      const userName = (reg.user?.name || '').toLowerCase();
+      const userEmail = (reg.user?.email || '').toLowerCase();
+      const userPhone = (reg.user?.phone || '').toLowerCase();
+      const vehicle = (reg.vehicle || '').toLowerCase();
+      const groundName = (reg.session?.trainingGround?.name || '').toLowerCase();
+      const shiftName = (reg.session?.trainingShift?.name || '').toLowerCase();
+      const searchLower = debouncedSearchTerm.toLowerCase().trim();
+
+      // 1. Tìm kiếm từ khóa chung (tên, email, sđt, xe, ca, trung tâm)
+      const matchesSearch = !searchLower || 
+                            userName.includes(searchLower) || 
+                            userEmail.includes(searchLower) ||
+                            userPhone.includes(searchLower) ||
+                            vehicle.includes(searchLower) ||
+                            groundName.includes(searchLower) ||
+                            shiftName.includes(searchLower);
+
+      // 2. Bộ lọc tên người dùng / chọn người dùng
+      const matchesUser = !filterUserId || 
+                          reg.userId?.toString() === filterUserId || 
+                          userName.includes(filterUserId.toLowerCase());
+
+      // 3. Khoảng thời gian tập: từ ngày đến ngày
+      let regDateStr = '';
+      if (reg.session?.date) {
+        try {
+          const d = new Date(reg.session.date);
+          const pad = (n: number) => String(n).padStart(2, '0');
+          regDateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+        } catch {
+          regDateStr = (reg.session.date || '').substring(0, 10);
+        }
       }
-      return acc;
-    }, {})
-  );
+      const matchesFromDate = !filterFromDate || regDateStr >= filterFromDate;
+      const matchesToDate = !filterToDate || regDateStr <= filterToDate;
 
-  const filteredRegistrations = allRegistrations.filter((reg: any) => {
-    const userName = (reg.user?.name || '').toLowerCase();
-    const userEmail = (reg.user?.email || '').toLowerCase();
-    const userPhone = (reg.user?.phone || '').toLowerCase();
-    const vehicle = (reg.vehicle || '').toLowerCase();
-    const groundName = (reg.session?.trainingGround?.name || '').toLowerCase();
-    const shiftName = (reg.session?.trainingShift?.name || '').toLowerCase();
-    const searchLower = searchTerm.toLowerCase().trim();
+      // 4. Lọc theo trung tâm
+      const matchesGround = !filterGround || reg.session?.trainingGround?.id?.toString() === filterGround;
 
-    // 1. Tìm kiếm từ khóa chung (tên, email, sđt, xe, ca, trung tâm)
-    const matchesSearch = !searchLower || 
-                          userName.includes(searchLower) || 
-                          userEmail.includes(searchLower) ||
-                          userPhone.includes(searchLower) ||
-                          vehicle.includes(searchLower) ||
-                          groundName.includes(searchLower) ||
-                          shiftName.includes(searchLower);
+      return matchesSearch && matchesUser && matchesFromDate && matchesToDate && matchesGround;
+    }).sort((a: any, b: any) => {
+      // Sắp xếp theo tên giáo viên / người dùng (theo thứ tự bảng chữ cái tiếng Việt)
+      const nameA = (a.user?.name || a.user?.username || '').trim();
+      const nameB = (b.user?.name || b.user?.username || '').trim();
 
-    // 2. Bộ lọc tên người dùng / chọn người dùng
-    const matchesUser = !filterUserId || 
-                        reg.userId?.toString() === filterUserId || 
-                        userName.includes(filterUserId.toLowerCase());
+      // Lấy từ cuối cùng (tên chính) để so sánh chuẩn tiếng Việt, nếu trùng thì so sánh cả họ tên
+      const partsA = nameA.split(' ');
+      const partsB = nameB.split(' ');
+      const firstNameA = partsA[partsA.length - 1] || '';
+      const firstNameB = partsB[partsB.length - 1] || '';
 
-    // 3. Khoảng thời gian tập: từ ngày đến ngày
-    let regDateStr = '';
-    if (reg.session?.date) {
-      try {
-        const d = new Date(reg.session.date);
-        const pad = (n: number) => String(n).padStart(2, '0');
-        regDateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-      } catch {
-        regDateStr = (reg.session.date || '').substring(0, 10);
-      }
-    }
-    const matchesFromDate = !filterFromDate || regDateStr >= filterFromDate;
-    const matchesToDate = !filterToDate || regDateStr <= filterToDate;
+      const firstCompare = firstNameA.localeCompare(firstNameB, 'vi', { sensitivity: 'base' });
+      if (firstCompare !== 0) return firstCompare;
 
-    // 4. Lọc theo trung tâm
-    const matchesGround = !filterGround || reg.session?.trainingGround?.id?.toString() === filterGround;
+      const fullCompare = nameA.localeCompare(nameB, 'vi', { sensitivity: 'base' });
+      if (fullCompare !== 0) return fullCompare;
 
-    return matchesSearch && matchesUser && matchesFromDate && matchesToDate && matchesGround;
-  }).sort((a: any, b: any) => {
-    // Sắp xếp theo tên giáo viên / người dùng (theo thứ tự bảng chữ cái tiếng Việt)
-    const nameA = (a.user?.name || a.user?.username || '').trim();
-    const nameB = (b.user?.name || b.user?.username || '').trim();
+      // Nếu cùng tên thì sắp theo ngày tập tăng dần
+      const dateA = new Date(a.session?.date || 0).getTime();
+      const dateB = new Date(b.session?.date || 0).getTime();
+      if (dateA !== dateB) return dateA - dateB;
 
-    // Lấy từ cuối cùng (tên chính) để so sánh chuẩn tiếng Việt, nếu trùng thì so sánh cả họ tên
-    const partsA = nameA.split(' ');
-    const partsB = nameB.split(' ');
-    const firstNameA = partsA[partsA.length - 1] || '';
-    const firstNameB = partsB[partsB.length - 1] || '';
-
-    const firstCompare = firstNameA.localeCompare(firstNameB, 'vi', { sensitivity: 'base' });
-    if (firstCompare !== 0) return firstCompare;
-
-    const fullCompare = nameA.localeCompare(nameB, 'vi', { sensitivity: 'base' });
-    if (fullCompare !== 0) return fullCompare;
-
-    // Nếu cùng tên thì sắp theo ngày tập tăng dần
-    const dateA = new Date(a.session?.date || 0).getTime();
-    const dateB = new Date(b.session?.date || 0).getTime();
-    if (dateA !== dateB) return dateA - dateB;
-
-    return (a.id || 0) - (b.id || 0);
-  });
+      return (a.id || 0) - (b.id || 0);
+    });
+  }, [allRegistrations, debouncedSearchTerm, filterUserId, filterFromDate, filterToDate, filterGround]);
 
   const exportToExcel = () => {
     const dataToExport = filteredRegistrations.map((reg: any) => ({
@@ -461,6 +481,22 @@ const TrainingRegistration = () => {
           <p className="text-muted" style={{ marginTop: '0.5rem', marginBottom: 0 }}>
             {viewMode === 'GRID' ? 'Chọn các ca tập và xe còn trống để đăng ký' : viewMode === 'LIST' ? 'Danh sách thông tin người đăng ký tập xe' : 'Phân bổ xe thủ công cho người dùng'}
           </p>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+          {lastUpdated && (
+            <span className="text-muted" style={{ fontSize: '0.82rem' }}>
+              Cập nhật: {lastUpdated}
+            </span>
+          )}
+          <button
+            className="btn btn-light btn-sm"
+            onClick={() => fetchData(false, true)}
+            disabled={isRefreshing}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', border: '1px solid var(--border)' }}
+          >
+            <RefreshCw size={14} className={isRefreshing ? 'animate-spin' : ''} />
+            Làm mới
+          </button>
         </div>
       </div>
       

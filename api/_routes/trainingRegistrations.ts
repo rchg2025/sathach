@@ -6,18 +6,32 @@ const router = Router();
 // Lấy danh sách các ca tập khả dụng cho đăng ký
 router.get('/sessions', async (req, res) => {
   try {
-    const now = new Date();
-    
-    // Lấy các session có date >= today, vì qua ngày thì không đăng ký được
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const { upcomingOnly } = req.query;
+    const where: any = {};
+
+    if (upcomingOnly === 'true') {
+      const vnTimeString = new Date().toLocaleString('en-US', { timeZone: 'Asia/Ho_Chi_Minh' });
+      const vnTime = new Date(vnTimeString);
+      const vnYear = vnTime.getFullYear();
+      const vnMonth = String(vnTime.getMonth() + 1).padStart(2, '0');
+      const vnDate = String(vnTime.getDate()).padStart(2, '0');
+      // Subtract 1 day buffer for timezone safety; frontend filters exact local date
+      const todayMinusBuffer = new Date(`${vnYear}-${vnMonth}-${vnDate}T00:00:00+07:00`);
+      todayMinusBuffer.setDate(todayMinusBuffer.getDate() - 1);
+      where.date = { gte: todayMinusBuffer };
+    }
 
     const sessions = await prisma.trainingSession.findMany({
+      where,
       include: {
         trainingGround: true,
         trainingShift: true,
         registrations: {
-          include: { user: true }
+          include: {
+            user: {
+              select: { id: true, name: true, username: true, email: true, phone: true, role: true }
+            }
+          }
         }
       },
       orderBy: { date: 'desc' }

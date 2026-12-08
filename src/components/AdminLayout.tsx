@@ -25,6 +25,7 @@ import {
   CheckSquare
 } from 'lucide-react';
 import { API_BASE_URL } from '../config';
+import { useSmartPolling } from '../hooks/useSmartPolling';
 
 interface AdminLayoutProps {
   children: React.ReactNode;
@@ -52,46 +53,45 @@ const AdminLayout: React.FC<AdminLayoutProps> = ({ children, user }) => {
     navigate('/login');
   };
 
-  React.useEffect(() => {
+  const ping = React.useCallback(async () => {
     if (!user?.id) return;
-    const ping = async () => {
-      try {
-        await fetch(`${API_BASE_URL}/api/auth/ping`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId: user.id })
-        });
-      } catch (e) { console.error('Ping error', e); }
-    };
-    
-    // Ping immediately and then every 1 minute
-    ping();
-    const interval = setInterval(ping, 60000);
-    return () => clearInterval(interval);
+    try {
+      await fetch(`${API_BASE_URL}/api/auth/ping`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: user.id })
+      });
+    } catch (e) { console.error('Ping error', e); }
   }, [user?.id]);
 
+  useSmartPolling(ping, {
+    enabled: Boolean(user?.id),
+    intervalMs: 60000,
+    fetchOnMount: true,
+    fetchOnFocus: true
+  });
+
   // Lấy số lượng đơn tạm ứng đang chờ duyệt cho Kế toán / Admin / Superadmin
-  React.useEffect(() => {
-    const isAccountantOrAdmin = user?.role === 'ACCOUNTANT' || user?.role === 'ADMIN' || user?.username === 'quantri';
+  const isAccountantOrAdmin = user?.role === 'ACCOUNTANT' || user?.role === 'ADMIN' || user?.username === 'quantri';
+  const fetchPendingCount = React.useCallback(async () => {
     if (!isAccountantOrAdmin) return;
-
-    const fetchPendingCount = async () => {
-      try {
-        const res = await fetch(`${API_BASE_URL}/api/manager/finance/advance-requests/pending-count`);
-        if (res.ok) {
-          const data = await res.json();
-          setPendingAdvanceCount(data.count || 0);
-        }
-      } catch (e) {
-        // Lặng lẽ bỏ qua nếu lỗi mạng
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/manager/finance/advance-requests/pending-count`);
+      if (res.ok) {
+        const data = await res.json();
+        setPendingAdvanceCount(data.count || 0);
       }
-    };
+    } catch {
+      // Lặng lẽ bỏ qua nếu lỗi mạng
+    }
+  }, [isAccountantOrAdmin]);
 
-    fetchPendingCount();
-    // Cập nhật định kỳ mỗi 30 giây hoặc khi chuyển route
-    const countInterval = setInterval(fetchPendingCount, 30000);
-    return () => clearInterval(countInterval);
-  }, [user?.role, user?.username, location.pathname]);
+  useSmartPolling(fetchPendingCount, {
+    enabled: isAccountantOrAdmin,
+    intervalMs: 45000,
+    fetchOnMount: true,
+    fetchOnFocus: true
+  });
 
   const isActive = (path: string) => location.pathname === path ? 'active' : '';
 

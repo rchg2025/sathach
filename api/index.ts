@@ -1,7 +1,5 @@
 import expressApp from 'express';
 import cors from 'cors';
-import fs from 'fs';
-import path from 'path';
 import prisma from './_prisma';
 
 import authRoutes from './_routes/auth';
@@ -17,8 +15,8 @@ import financeRoutes from './_routes/finance';
 const app = expressApp();
 
 app.use(cors());
-app.use(expressApp.json({ limit: '50mb' }));
-app.use(expressApp.urlencoded({ extended: true, limit: '50mb' }));
+app.use(expressApp.json({ limit: '15mb' }));
+app.use(expressApp.urlencoded({ extended: true, limit: '15mb' }));
 
 app.use('/api/auth', authRoutes);
 app.use('/api/manager', managerRoutes);

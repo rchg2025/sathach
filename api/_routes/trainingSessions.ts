@@ -10,7 +10,11 @@ router.get('/', async (req, res) => {
         trainingGround: true,
         trainingShift: true,
         registrations: {
-          include: { user: true }
+          include: {
+            user: {
+              select: { id: true, name: true, username: true, email: true, phone: true, role: true }
+            }
+          }
         }
       },
       orderBy: { date: 'desc' }

@@ -17,7 +17,9 @@ router.get('/lookup/:cccd', async (req, res) => {
             progress: {
               include: {
                 exam: true,
-                examiner: true
+                examiner: {
+                  select: { id: true, name: true, role: true }
+                }
               }
             },
             scores: {

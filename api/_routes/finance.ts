@@ -3,35 +3,32 @@ import prisma from '../_prisma';
 
 const router = Router();
 
-// Helper xác định tỉ lệ % thù lao của giáo viên:
+// Helper xác định tỉ lệ % thù lao của giáo viên từ danh sách cấu hình đã tải:
 // Ưu tiên 1: Cấu hình riêng cho Giáo viên (TeacherRateConfig)
 // Ưu tiên 2: Cấu hình theo Khóa học (TuitionFeeConfig)
-async function getEffectiveTeacherRate(
+function resolveTeacherRateFromList(
+  teacherRates: Array<{
+    teacherId: number;
+    courseId: number | null;
+    transmissionType: string | null;
+    scheduleType: string | null;
+    ratePercent: number;
+  }>,
   teacherId: number,
   courseId: number,
   transmissionType: string,
   scheduleType: string,
   courseDefaultPercent: number
-): Promise<number> {
-  // Tìm cấu hình riêng cho GV
-  const specificRate = await prisma.teacherRateConfig.findFirst({
-    where: {
-      teacherId,
-      OR: [
-        { courseId, transmissionType, scheduleType },
-        { courseId, transmissionType: null, scheduleType: null },
-        { courseId: null, transmissionType, scheduleType },
-        { courseId: null, transmissionType: null, scheduleType: null }
-      ]
-    },
-    orderBy: [
-      { courseId: 'desc' }, // Cấu hình có courseId cụ thể ưu tiên hơn
-      { transmissionType: 'desc' }
-    ]
-  });
+): number {
+  const candidates = teacherRates.filter(r => r.teacherId === teacherId);
+  const match =
+    candidates.find(r => r.courseId === courseId && r.transmissionType === transmissionType && r.scheduleType === scheduleType) ||
+    candidates.find(r => r.courseId === courseId && r.transmissionType === null && r.scheduleType === null) ||
+    candidates.find(r => r.courseId === null && r.transmissionType === transmissionType && r.scheduleType === scheduleType) ||
+    candidates.find(r => r.courseId === null && r.transmissionType === null && r.scheduleType === null);
 
-  if (specificRate && specificRate.ratePercent !== null && specificRate.ratePercent !== undefined) {
-    return specificRate.ratePercent;
+  if (match && match.ratePercent !== null && match.ratePercent !== undefined) {
+    return match.ratePercent;
   }
   return courseDefaultPercent;
 }
@@ -447,51 +444,100 @@ router.get('/advance-requests', async (req, res) => {
       orderBy: { createdAt: 'desc' }
     });
 
-    // Lấy thông tin học sinh & tổng học phí cho từng request
-    const requestsWithStudents = await Promise.all(
-      requests.map(async (r) => {
-        const students = await prisma.student.findMany({
-          where: { teacherId: r.teacherId, courseId: r.courseId },
-          include: {
-            tuitionInfo: { include: { tuitionConfig: true } }
+    if (requests.length === 0) {
+      return res.json([]);
+    }
+
+    // Batch-load related students, tuition configs, and teacher rates in 3 queries instead of N*M queries
+    const teacherIds = [...new Set(requests.map(r => r.teacherId))];
+    const courseIds = [...new Set(requests.map(r => r.courseId))];
+
+    const [allStudents, allConfigs, allTeacherRates] = await Promise.all([
+      prisma.student.findMany({
+        where: {
+          teacherId: { in: teacherIds },
+          courseId: { in: courseIds }
+        },
+        select: {
+          id: true,
+          name: true,
+          cccd: true,
+          teacherId: true,
+          courseId: true,
+          tuitionInfo: {
+            select: {
+              transmissionType: true,
+              scheduleType: true,
+              tuitionAmount: true,
+              teacherSharePercent: true
+            }
           }
-        });
-
-        const configs = await prisma.tuitionFeeConfig.findMany({ where: { courseId: r.courseId } });
-
-        const studentBreakdown = [];
-        let totalTuitionAmount = 0;
-
-        for (const s of students) {
-          const trans = s.tuitionInfo?.transmissionType || 'MANUAL';
-          const sched = s.tuitionInfo?.scheduleType || 'WEEKDAY';
-          const cfg = configs.find(c => c.transmissionType === trans && c.scheduleType === sched);
-          const tuition = s.tuitionInfo?.tuitionAmount || (cfg ? cfg.tuitionAmount : 0);
-          const defaultCoursePercent = cfg ? cfg.teacherSharePercent : 0;
-          const percent = await getEffectiveTeacherRate(r.teacherId, r.courseId, trans, sched, s.tuitionInfo?.teacherSharePercent || defaultCoursePercent);
-          const earned = (tuition * percent) / 100;
-
-          totalTuitionAmount += tuition;
-
-          studentBreakdown.push({
-            id: s.id,
-            name: s.name,
-            cccd: s.cccd,
-            transmissionType: trans,
-            scheduleType: sched,
-            tuitionAmount: tuition,
-            teacherSharePercent: percent,
-            earnedAmount: earned
-          });
         }
+      }),
+      prisma.tuitionFeeConfig.findMany({
+        where: { courseId: { in: courseIds } }
+      }),
+      prisma.teacherRateConfig.findMany({
+        where: { teacherId: { in: teacherIds } }
+      })
+    ]);
+
+    const studentsByPair = new Map<string, typeof allStudents>();
+    for (const s of allStudents) {
+      const key = `${s.teacherId}_${s.courseId}`;
+      const arr = studentsByPair.get(key) || [];
+      arr.push(s);
+      studentsByPair.set(key, arr);
+    }
+
+    const configsByCourse = new Map<number, typeof allConfigs>();
+    for (const cfg of allConfigs) {
+      const arr = configsByCourse.get(cfg.courseId) || [];
+      arr.push(cfg);
+      configsByCourse.set(cfg.courseId, arr);
+    }
+
+    const requestsWithStudents = requests.map(r => {
+      const students = studentsByPair.get(`${r.teacherId}_${r.courseId}`) || [];
+      const configs = configsByCourse.get(r.courseId) || [];
+
+      let totalTuitionAmount = 0;
+      const studentBreakdown = students.map(s => {
+        const trans = s.tuitionInfo?.transmissionType || 'MANUAL';
+        const sched = s.tuitionInfo?.scheduleType || 'WEEKDAY';
+        const cfg = configs.find(c => c.transmissionType === trans && c.scheduleType === sched);
+        const tuition = s.tuitionInfo?.tuitionAmount || (cfg ? cfg.tuitionAmount : 0);
+        const defaultCoursePercent = cfg ? cfg.teacherSharePercent : 0;
+        const percent = resolveTeacherRateFromList(
+          allTeacherRates,
+          r.teacherId,
+          r.courseId,
+          trans,
+          sched,
+          s.tuitionInfo?.teacherSharePercent || defaultCoursePercent
+        );
+        const earned = (tuition * percent) / 100;
+
+        totalTuitionAmount += tuition;
 
         return {
-          ...r,
-          totalTuitionAmount,
-          students: studentBreakdown
+          id: s.id,
+          name: s.name,
+          cccd: s.cccd,
+          transmissionType: trans,
+          scheduleType: sched,
+          tuitionAmount: tuition,
+          teacherSharePercent: percent,
+          earnedAmount: earned
         };
-      })
-    );
+      });
+
+      return {
+        ...r,
+        totalTuitionAmount,
+        students: studentBreakdown
+      };
+    });
 
     res.json(requestsWithStudents);
   } catch (error: any) {
@@ -511,16 +557,17 @@ router.get(['/advance-estimate', '/estimate'], async (req, res) => {
     const tId = Number(teacherId);
     const cId = Number(courseId);
 
-    // 1. Lấy danh sách học viên của GV trong khóa
-    const students = await prisma.student.findMany({
-      where: { teacherId: tId, courseId: cId },
-      include: {
-        tuitionInfo: { include: { tuitionConfig: true } }
-      }
-    });
-
-    // 2. Lấy cấu hình biểu giá của khóa để fallback nếu học viên chưa có thông tin
-    const configs = await prisma.tuitionFeeConfig.findMany({ where: { courseId: cId } });
+    // 1. Lấy danh sách học viên, biểu giá và tỉ lệ riêng của GV song song
+    const [students, configs, teacherRates] = await Promise.all([
+      prisma.student.findMany({
+        where: { teacherId: tId, courseId: cId },
+        include: {
+          tuitionInfo: { include: { tuitionConfig: true } }
+        }
+      }),
+      prisma.tuitionFeeConfig.findMany({ where: { courseId: cId } }),
+      prisma.teacherRateConfig.findMany({ where: { teacherId: tId } })
+    ]);
 
     // 3. Tính toán tổng thù lao
     let grossEstimatedAmount = 0;
@@ -538,7 +585,7 @@ router.get(['/advance-estimate', '/estimate'], async (req, res) => {
       const defaultCoursePercent = cfg ? cfg.teacherSharePercent : 0;
 
       // Ưu tiên tỉ lệ cài riêng cho GV
-      percent = await getEffectiveTeacherRate(tId, cId, trans, sched, s.tuitionInfo?.teacherSharePercent || defaultCoursePercent);
+      percent = resolveTeacherRateFromList(teacherRates, tId, cId, trans, sched, s.tuitionInfo?.teacherSharePercent || defaultCoursePercent);
       earned = (tuition * percent) / 100;
 
       grossEstimatedAmount += earned;
@@ -607,12 +654,14 @@ router.post('/advance-requests', async (req, res) => {
     const reqAmount = Number(requestedAmount);
 
     // Tính toán lại hạn mức để đảm bảo an toàn backend
-    const students = await prisma.student.findMany({
-      where: { teacherId: tId, courseId: cId },
-      include: { tuitionInfo: true }
-    });
-
-    const configs = await prisma.tuitionFeeConfig.findMany({ where: { courseId: cId } });
+    const [students, configs, teacherRates] = await Promise.all([
+      prisma.student.findMany({
+        where: { teacherId: tId, courseId: cId },
+        include: { tuitionInfo: true }
+      }),
+      prisma.tuitionFeeConfig.findMany({ where: { courseId: cId } }),
+      prisma.teacherRateConfig.findMany({ where: { teacherId: tId } })
+    ]);
 
     let grossEstimatedAmount = 0;
     for (const s of students) {
@@ -621,7 +670,7 @@ router.post('/advance-requests', async (req, res) => {
       const cfg = configs.find(c => c.transmissionType === trans && c.scheduleType === sched);
       const tuition = s.tuitionInfo?.tuitionAmount || (cfg ? cfg.tuitionAmount : 0);
       const defaultCoursePercent = cfg ? cfg.teacherSharePercent : 0;
-      const percent = await getEffectiveTeacherRate(tId, cId, trans, sched, s.tuitionInfo?.teacherSharePercent || defaultCoursePercent);
+      const percent = resolveTeacherRateFromList(teacherRates, tId, cId, trans, sched, s.tuitionInfo?.teacherSharePercent || defaultCoursePercent);
       grossEstimatedAmount += (tuition * percent) / 100;
     }
 
@@ -904,48 +953,113 @@ router.get('/settlement-summary', async (req, res) => {
       _count: { id: true }
     });
 
-    const results = await Promise.all(
-      pairs.map(async (p) => {
-        if (!p.teacherId || !p.courseId) return null;
+    const validPairs = pairs.filter((p): p is { teacherId: number; courseId: number; _count: { id: number } } => Boolean(p.teacherId && p.courseId));
+    if (validPairs.length === 0) {
+      return res.json([]);
+    }
 
-        const teacher = await prisma.user.findUnique({
-          where: { id: p.teacherId },
-          select: { id: true, name: true, username: true, phone: true }
-        });
-        const course = await prisma.course.findUnique({
-          where: { id: p.courseId },
-          select: { id: true, name: true, startDate: true, endDate: true }
-        });
+    const teacherIds = [...new Set(validPairs.map(p => p.teacherId))];
+    const courseIds = [...new Set(validPairs.map(p => p.courseId))];
 
+    // Batch-load all required tables in parallel (6 queries total regardless of pair/student count)
+    const [teachers, courses, allStudents, allConfigs, allTeacherRates, allRequests] = await Promise.all([
+      prisma.user.findMany({
+        where: { id: { in: teacherIds } },
+        select: { id: true, name: true, username: true, phone: true }
+      }),
+      prisma.course.findMany({
+        where: { id: { in: courseIds } },
+        select: { id: true, name: true, startDate: true, endDate: true }
+      }),
+      prisma.student.findMany({
+        where: { teacherId: { in: teacherIds }, courseId: { in: courseIds } },
+        select: {
+          id: true,
+          name: true,
+          cccd: true,
+          teacherId: true,
+          courseId: true,
+          tuitionInfo: {
+            select: {
+              transmissionType: true,
+              scheduleType: true,
+              tuitionAmount: true,
+              teacherSharePercent: true
+            }
+          }
+        }
+      }),
+      prisma.tuitionFeeConfig.findMany({
+        where: { courseId: { in: courseIds } }
+      }),
+      prisma.teacherRateConfig.findMany({
+        where: { teacherId: { in: teacherIds } }
+      }),
+      prisma.advancePaymentRequest.findMany({
+        where: { teacherId: { in: teacherIds }, courseId: { in: courseIds } },
+        include: { deductions: true },
+        orderBy: { createdAt: 'desc' }
+      })
+    ]);
+
+    const teacherMap = new Map(teachers.map(t => [t.id, t]));
+    const courseMap = new Map(courses.map(c => [c.id, c]));
+
+    const studentsByPair = new Map<string, typeof allStudents>();
+    for (const s of allStudents) {
+      const key = `${s.teacherId}_${s.courseId}`;
+      const arr = studentsByPair.get(key) || [];
+      arr.push(s);
+      studentsByPair.set(key, arr);
+    }
+
+    const configsByCourse = new Map<number, typeof allConfigs>();
+    for (const cfg of allConfigs) {
+      const arr = configsByCourse.get(cfg.courseId) || [];
+      arr.push(cfg);
+      configsByCourse.set(cfg.courseId, arr);
+    }
+
+    const requestsByPair = new Map<string, typeof allRequests>();
+    for (const reqItem of allRequests) {
+      const key = `${reqItem.teacherId}_${reqItem.courseId}`;
+      const arr = requestsByPair.get(key) || [];
+      arr.push(reqItem);
+      requestsByPair.set(key, arr);
+    }
+
+    const validResults = validPairs
+      .map(p => {
+        const teacher = teacherMap.get(p.teacherId);
+        const course = courseMap.get(p.courseId);
         if (!teacher || !course) return null;
 
-        // Lấy danh sách học viên
-        const students = await prisma.student.findMany({
-          where: { teacherId: p.teacherId, courseId: p.courseId },
-          include: {
-            tuitionInfo: { include: { tuitionConfig: true } }
-          }
-        });
-
-        const configs = await prisma.tuitionFeeConfig.findMany({ where: { courseId: p.courseId } });
+        const pairKey = `${p.teacherId}_${p.courseId}`;
+        const students = studentsByPair.get(pairKey) || [];
+        const configs = configsByCourse.get(p.courseId) || [];
 
         let totalTuition = 0;
         let grossEarned = 0;
-        const studentBreakdown = [];
-
-        for (const s of students) {
+        const studentBreakdown = students.map(s => {
           const trans = s.tuitionInfo?.transmissionType || 'MANUAL';
           const sched = s.tuitionInfo?.scheduleType || 'WEEKDAY';
           const cfg = configs.find(c => c.transmissionType === trans && c.scheduleType === sched);
           const tuition = s.tuitionInfo?.tuitionAmount || (cfg ? cfg.tuitionAmount : 0);
           const defaultCoursePercent = cfg ? cfg.teacherSharePercent : 0;
-          const percent = await getEffectiveTeacherRate(p.teacherId, p.courseId, trans, sched, s.tuitionInfo?.teacherSharePercent || defaultCoursePercent);
+          const percent = resolveTeacherRateFromList(
+            allTeacherRates,
+            p.teacherId,
+            p.courseId,
+            trans,
+            sched,
+            s.tuitionInfo?.teacherSharePercent || defaultCoursePercent
+          );
           const earned = (tuition * percent) / 100;
 
           totalTuition += tuition;
           grossEarned += earned;
 
-          studentBreakdown.push({
+          return {
             id: s.id,
             name: s.name,
             cccd: s.cccd,
@@ -954,18 +1068,13 @@ router.get('/settlement-summary', async (req, res) => {
             tuitionAmount: tuition,
             teacherSharePercent: percent,
             earnedAmount: earned
-          });
-        }
-
-        // Lấy các đơn tạm ứng & quyết toán của GV trong khóa
-        const allRequests = await prisma.advancePaymentRequest.findMany({
-          where: { teacherId: p.teacherId, courseId: p.courseId },
-          include: { deductions: true },
-          orderBy: { createdAt: 'desc' }
+          };
         });
 
+        const pairRequests = requestsByPair.get(pairKey) || [];
+
         // Tạm ứng đã duyệt/đã chi (TU-...)
-        const advanceRequests = allRequests.filter(r => !r.requestCode.startsWith('QT-'));
+        const advanceRequests = pairRequests.filter(r => !r.requestCode.startsWith('QT-'));
         const totalAdvancePaid = advanceRequests
           .filter(r => r.status === 'PAID')
           .reduce((sum, r) => sum + (r.approvedAmount || r.requestedAmount || 0), 0);
@@ -975,7 +1084,7 @@ router.get('/settlement-summary', async (req, res) => {
           .reduce((sum, r) => sum + (r.approvedAmount || r.requestedAmount || 0), 0);
 
         // Quyết toán (QT-...)
-        const settlementRequests = allRequests.filter(r => r.requestCode.startsWith('QT-'));
+        const settlementRequests = pairRequests.filter(r => r.requestCode.startsWith('QT-'));
         const totalSettledPaid = settlementRequests
           .filter(r => r.status === 'PAID')
           .reduce((sum, r) => sum + (r.approvedAmount || r.requestedAmount || 0), 0);
@@ -1001,9 +1110,8 @@ router.get('/settlement-summary', async (req, res) => {
           students: studentBreakdown
         };
       })
-    );
+      .filter(Boolean);
 
-    const validResults = results.filter(Boolean);
     res.json(validResults);
   } catch (error: any) {
     console.error('Error fetching settlement summary:', error);
@@ -1033,12 +1141,14 @@ router.post('/settlement', async (req, res) => {
     const payAmount = Number(finalAmount || 0);
 
     // Tính toán lại tổng thù lao
-    const students = await prisma.student.findMany({
-      where: { teacherId: tId, courseId: cId },
-      include: { tuitionInfo: true }
-    });
-
-    const configs = await prisma.tuitionFeeConfig.findMany({ where: { courseId: cId } });
+    const [students, configs, teacherRates] = await Promise.all([
+      prisma.student.findMany({
+        where: { teacherId: tId, courseId: cId },
+        include: { tuitionInfo: true }
+      }),
+      prisma.tuitionFeeConfig.findMany({ where: { courseId: cId } }),
+      prisma.teacherRateConfig.findMany({ where: { teacherId: tId } })
+    ]);
 
     let grossEstimatedAmount = 0;
     for (const s of students) {
@@ -1047,7 +1157,7 @@ router.post('/settlement', async (req, res) => {
       const cfg = configs.find(c => c.transmissionType === trans && c.scheduleType === sched);
       const tuition = s.tuitionInfo?.tuitionAmount || (cfg ? cfg.tuitionAmount : 0);
       const defaultCoursePercent = cfg ? cfg.teacherSharePercent : 0;
-      const percent = await getEffectiveTeacherRate(tId, cId, trans, sched, s.tuitionInfo?.teacherSharePercent || defaultCoursePercent);
+      const percent = resolveTeacherRateFromList(teacherRates, tId, cId, trans, sched, s.tuitionInfo?.teacherSharePercent || defaultCoursePercent);
       grossEstimatedAmount += (tuition * percent) / 100;
     }
 

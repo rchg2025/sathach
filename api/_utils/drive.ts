@@ -2,6 +2,73 @@ import { google } from 'googleapis';
 import stream from 'stream';
 import prisma from '../_prisma';
 
+interface CachedDriveConfig {
+  clientEmail: string;
+  privateKey: string;
+  folderId: string;
+  expiresAt: number;
+}
+
+let cachedConfig: CachedDriveConfig | null = null;
+const DRIVE_CONFIG_TTL_MS = 5 * 60 * 1000;
+
+let cachedClients: Record<string, { drive: any; expiresAt: number }> = {};
+const mimeTypeCache = new Map<string, string>();
+
+export function invalidateDriveCache() {
+  cachedConfig = null;
+  cachedClients = {};
+}
+
+function getOrCreateDriveInstance(clientEmail: string, privateKey: string, scopes: string[]) {
+  const scopeKey = scopes.join(',');
+  const existing = cachedClients[scopeKey];
+  if (existing && existing.expiresAt > Date.now()) {
+    return existing.drive;
+  }
+
+  const formattedPrivateKey = formatPrivateKey(privateKey);
+  const auth = new google.auth.GoogleAuth({
+    credentials: {
+      client_email: clientEmail,
+      private_key: formattedPrivateKey,
+    },
+    scopes,
+  });
+
+  const drive = google.drive({ version: 'v3', auth });
+  cachedClients[scopeKey] = { drive, expiresAt: Date.now() + DRIVE_CONFIG_TTL_MS };
+  return drive;
+}
+
+async function getDriveConfig(): Promise<{ clientEmail: string; privateKey: string; folderId: string }> {
+  if (cachedConfig && cachedConfig.expiresAt > Date.now()) {
+    return cachedConfig;
+  }
+
+  const settings = await prisma.setting.findMany({
+    where: {
+      key: {
+        in: ['drive_client_email', 'drive_private_key', 'drive_folder_id']
+      }
+    }
+  });
+
+  const config = settings.reduce((acc: any, s) => {
+    acc[s.key] = s.value;
+    return acc;
+  }, {});
+
+  cachedConfig = {
+    clientEmail: config.drive_client_email || '',
+    privateKey: config.drive_private_key || '',
+    folderId: config.drive_folder_id || '',
+    expiresAt: Date.now() + DRIVE_CONFIG_TTL_MS
+  };
+
+  return cachedConfig;
+}
+
 function formatPrivateKey(key: string) {
   let formatted = key;
   try {
@@ -50,38 +117,13 @@ async function getOrCreateFolder(drive: any, parentId: string, folderName: strin
 }
 
 export async function uploadFileToDrive(file: Express.Multer.File): Promise<string> {
-  const settings = await prisma.setting.findMany({
-    where: {
-      key: {
-        in: ['drive_client_email', 'drive_private_key', 'drive_folder_id']
-      }
-    }
-  });
-
-  const config = settings.reduce((acc: any, s) => {
-    acc[s.key] = s.value;
-    return acc;
-  }, {});
-
-  const clientEmail = config.drive_client_email;
-  const privateKey = config.drive_private_key;
-  const folderId = config.drive_folder_id;
+  const { clientEmail, privateKey, folderId } = await getDriveConfig();
 
   if (!clientEmail || !privateKey || !folderId) {
     throw new Error('Google Drive configuration is missing in Settings');
   }
 
-  const formattedPrivateKey = formatPrivateKey(privateKey);
-
-  const auth = new google.auth.GoogleAuth({
-    credentials: {
-      client_email: clientEmail,
-      private_key: formattedPrivateKey,
-    },
-    scopes: ['https://www.googleapis.com/auth/drive.file'],
-  });
-
-  const drive = google.drive({ version: 'v3', auth });
+  const drive = getOrCreateDriveInstance(clientEmail, privateKey, ['https://www.googleapis.com/auth/drive.file']);
   
   // Create or get Year and Month folders
   const date = new Date();
@@ -162,43 +204,29 @@ export async function testDriveConnection(clientEmail: string, privateKey: strin
 }
 
 export async function getDriveFileStream(fileId: string): Promise<{ stream: any, mimeType: string }> {
-  const settings = await prisma.setting.findMany({
-    where: {
-      key: {
-        in: ['drive_client_email', 'drive_private_key']
-      }
-    }
-  });
-
-  const config = settings.reduce((acc: any, s) => {
-    acc[s.key] = s.value;
-    return acc;
-  }, {});
-
-  const clientEmail = config.drive_client_email;
-  const privateKey = config.drive_private_key;
+  const { clientEmail, privateKey } = await getDriveConfig();
 
   if (!clientEmail || !privateKey) {
     throw new Error('Google Drive configuration is missing');
   }
 
-  const formattedPrivateKey = formatPrivateKey(privateKey);
+  const drive = getOrCreateDriveInstance(clientEmail, privateKey, ['https://www.googleapis.com/auth/drive.readonly']);
 
-  const auth = new google.auth.GoogleAuth({
-    credentials: {
-      client_email: clientEmail,
-      private_key: formattedPrivateKey,
-    },
-    scopes: ['https://www.googleapis.com/auth/drive.readonly'],
-  });
-
-  const drive = google.drive({ version: 'v3', auth });
-
-  const metadata = await drive.files.get({
-    fileId,
-    fields: 'mimeType',
-    supportsAllDrives: true,
-  });
+  let mimeType = mimeTypeCache.get(fileId);
+  if (!mimeType) {
+    const metadata = await drive.files.get({
+      fileId,
+      fields: 'mimeType',
+      supportsAllDrives: true,
+    });
+    const resolvedMimeType: string = metadata.data.mimeType || 'image/jpeg';
+    if (mimeTypeCache.size >= 500) {
+      const oldestKey = mimeTypeCache.keys().next().value;
+      if (oldestKey) mimeTypeCache.delete(oldestKey);
+    }
+    mimeTypeCache.set(fileId, resolvedMimeType);
+    mimeType = resolvedMimeType;
+  }
 
   const response = await drive.files.get({
     fileId,
@@ -208,43 +236,18 @@ export async function getDriveFileStream(fileId: string): Promise<{ stream: any,
 
   return {
     stream: response.data,
-    mimeType: metadata.data.mimeType || 'image/jpeg',
+    mimeType: mimeType || 'image/jpeg',
   };
 }
 
 async function getDriveClient() {
-  const settings = await prisma.setting.findMany({
-    where: {
-      key: {
-        in: ['drive_client_email', 'drive_private_key', 'drive_folder_id']
-      }
-    }
-  });
-
-  const config = settings.reduce((acc: any, s) => {
-    acc[s.key] = s.value;
-    return acc;
-  }, {});
-
-  const clientEmail = config.drive_client_email;
-  const privateKey = config.drive_private_key;
-  const folderId = config.drive_folder_id;
+  const { clientEmail, privateKey, folderId } = await getDriveConfig();
 
   if (!clientEmail || !privateKey || !folderId) {
     throw new Error('Google Drive configuration is missing in Settings');
   }
 
-  const formattedPrivateKey = formatPrivateKey(privateKey);
-
-  const auth = new google.auth.GoogleAuth({
-    credentials: {
-      client_email: clientEmail,
-      private_key: formattedPrivateKey,
-    },
-    scopes: ['https://www.googleapis.com/auth/drive'],
-  });
-
-  const drive = google.drive({ version: 'v3', auth });
+  const drive = getOrCreateDriveInstance(clientEmail, privateKey, ['https://www.googleapis.com/auth/drive']);
   const backupFolderId = await getOrCreateFolder(drive, folderId, 'Backups');
 
   return { drive, backupFolderId };

@@ -38,16 +38,30 @@ rsync -avz --delete \
   --exclude '.next' \
   --exclude '.env' \
   --exclude '*.log' \
+  --exclude '*.sql' \
+  --exclude 'prisma/dev.db' \
+  --exclude 'patch*.js' \
+  --exclude 'check_*.js' \
+  --exclude 'fix*.js' \
+  --exclude 'wait*.js' \
+  --exclude 'test_*.js' \
+  --exclude 'test-*.ts' \
+  --exclude 'kill_db.js' \
+  --exclude 'backup_db.js' \
+  --exclude 'assignments_dump.json' \
   --exclude '.DS_Store' \
   -e "ssh -F /dev/null -i $SSH_KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" \
   ./ $VPS_USER@$VPS_HOST:$REMOTE_DIR/
 
 echo ""
 echo "=========================================="
-echo "⚡ 4. Reloading on VPS..."
+echo "⚡ 4. Updating DB indexes & Reloading on VPS..."
 echo "=========================================="
 ssh -F /dev/null -i $SSH_KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null $VPS_USER@$VPS_HOST << 'REMOTE_EXEC'
 cd /var/www/sathach
+echo "Syncing Prisma schema indexes & client..."
+npx prisma db push --skip-generate
+npx prisma generate
 echo "Restarting sathach.service..."
 systemctl restart sathach
 sleep 2

@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
 import axios from 'axios';
 import { API_BASE_URL } from '../config';
+import { fetchSettingsCached } from '../utils/apiCache';
 
 const StudentSearch = () => {
   const [cccd, setCccd] = useState('');
@@ -18,10 +19,10 @@ const StudentSearch = () => {
   };
 
   useEffect(() => {
-    // Fetch dynamic logo
-    axios.get(`${API_BASE_URL}/api/manager/settings`)
-      .then(res => {
-        if (res.data.logo_url) setLogoUrl(res.data.logo_url);
+    // Fetch dynamic logo (cached)
+    fetchSettingsCached()
+      .then(data => {
+        if (data.logo_url) setLogoUrl(data.logo_url);
       })
       .catch(console.error);
   }, []);
@@ -67,8 +68,9 @@ const StudentSearch = () => {
     stopPolling();
     setIsPolling(true);
     
-    // Poll every 3 seconds
+    // Poll every 4 seconds only while tab is visible
     pollingRef.current = setInterval(async () => {
+      if (document.hidden) return;
       const data = await lookupStudent(searchCccd);
       
       if (data && data.testResults && data.testResults.length > 0) {
@@ -82,7 +84,7 @@ const StudentSearch = () => {
       } else {
         stopPolling();
       }
-    }, 3000);
+    }, 4000);
   };
 
   const stopPolling = () => {

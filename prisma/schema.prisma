@@ -34,6 +34,8 @@ model User {
   teacherRates          TeacherRateConfig[]
 
   @@index([role])
+  @@index([role, isActive])
+  @@index([isOnline, lastPingAt])
 }
 
 model SystemLog {
@@ -45,6 +47,7 @@ model SystemLog {
 
   @@index([userId])
   @@index([createdAt])
+  @@index([userId, action, createdAt])
 }
 
 model Student {
@@ -78,6 +81,9 @@ model Student {
   @@index([courseId])
   @@index([courseName])
   @@index([name])
+  @@index([teacherId])
+  @@index([teacherId, courseId])
+  @@index([createdAt])
 }
 
 model Course {
@@ -113,6 +119,8 @@ model VehicleType {
   assignments       TestAssignment[]
   createdAt         DateTime         @default(now())
   updatedAt         DateTime         @updatedAt
+
+  @@index([isActive])
 }
 
 model TestType {
@@ -174,6 +182,9 @@ model TestAssignment {
   @@index([courseId])
   @@index([testTypeId])
   @@index([assignmentDate])
+  @@index([examinerId, assignmentDate])
+  @@index([testTypeId, assignmentDate])
+  @@index([courseId, assignmentDate])
 }
 
 model TestResult {
@@ -199,6 +210,10 @@ model TestResult {
   @@index([testTypeId])
   @@index([status])
   @@index([createdAt])
+  @@index([updatedAt])
+  @@index([vehicleId, status])
+  @@index([testTypeId, status])
+  @@index([studentId, testTypeId, id])
 }
 
 model Score {
@@ -237,6 +252,9 @@ model ExamProgress {
   @@unique([testResultId, examId])
   @@index([examinerId])
   @@index([status])
+  @@index([createdAt])
+  @@index([examinerId, createdAt])
+  @@index([testResultId, status])
 }
 
 model RetakeSession {
@@ -292,6 +310,7 @@ model TrainingSession {
   registrations         TrainingRegistration[]
 
   @@index([date])
+  @@index([examDate])
   @@index([trainingGroundId])
   @@index([trainingShiftId])
 }
@@ -308,6 +327,7 @@ model TrainingRegistration {
 
   @@unique([trainingSessionId, vehicle])
   @@index([userId])
+  @@index([userId, createdAt])
 }
 
 // ==========================================
@@ -405,6 +425,8 @@ model AdvancePaymentRequest {
   @@index([teacherId])
   @@index([courseId])
   @@index([status])
+  @@index([createdAt])
+  @@index([teacherId, courseId, status])
 }
 
 model AdvancePaymentDeduction {

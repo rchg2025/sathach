@@ -84,10 +84,18 @@ router.get('/students', async (req, res) => {
         status: 'IN_PROGRESS' 
       },
       include: {
-        student: { include: { testResults: true, course: true, RetakeSession: true } },
+        student: {
+          include: {
+            testResults: {
+              select: { id: true, testTypeId: true, totalScore: true, status: true, createdAt: true }
+            },
+            course: { select: { id: true, name: true } },
+            RetakeSession: { select: { id: true, targetCourseId: true } }
+          }
+        },
         progress: true,
-        vehicle: true,
-        testType: true
+        vehicle: { select: { id: true, name: true } },
+        testType: { select: { id: true, name: true, maxScore: true, passingScore: true } }
       }
     });
 

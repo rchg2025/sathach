@@ -5,6 +5,7 @@ import { API_BASE_URL } from '../config';
 import { GoogleOAuthProvider, GoogleLogin } from '@react-oauth/google';
 import toast from 'react-hot-toast';
 import { KeyRound, Mail, Eye, EyeOff } from 'lucide-react';
+import { fetchSettingsCached } from '../utils/apiCache';
 
 const Login = () => {
   const [username, setUsername] = useState('');
@@ -27,17 +28,15 @@ const Login = () => {
   const navigate = useNavigate();
 
   useEffect(() => {
-    // Fetch settings for Google Client ID and Logo
-    const fetchSettings = async () => {
-      try {
-        const res = await axios.get(`${API_BASE_URL}/api/manager/settings`);
-        if (res.data.google_client_id) setClientId(res.data.google_client_id);
-        if (res.data.logo_url) setLogoUrl(res.data.logo_url);
-      } catch (e) {
+    // Fetch settings for Google Client ID and Logo (cached)
+    fetchSettingsCached()
+      .then(data => {
+        if (data.google_client_id) setClientId(data.google_client_id);
+        if (data.logo_url) setLogoUrl(data.logo_url);
+      })
+      .catch(e => {
         console.error('Cannot fetch settings', e);
-      }
-    };
-    fetchSettings();
+      });
   }, []);
 
   const handleLoginSuccess = (user: any, token: string) => {

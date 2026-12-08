@@ -1,12 +1,13 @@
 import { formatTimeDisplay } from "../utils/dateUtils";
 
 import { formatDateDisplay } from '../utils/dateUtils';
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, useCallback } from 'react';
 import axios from 'axios';
-import { Play, CheckCircle, Plus, Minus } from 'lucide-react';
+import { Play, CheckCircle, Plus, Minus, RefreshCw } from 'lucide-react';
 import toast from 'react-hot-toast';
 import AdminLayout from '../components/AdminLayout';
 import { API_BASE_URL } from '../config';
+import { useSmartPolling } from '../hooks/useSmartPolling';
 
 const ExaminerDashboard = () => {
   const [students, setStudents] = useState<any[]>([]);
@@ -21,30 +22,42 @@ const ExaminerDashboard = () => {
   const [baseScore, setBaseScore] = useState<number>(100);
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState('');
 
   useEffect(() => {
     const u = localStorage.getItem('user');
     if (u) {
       const parsedUser = JSON.parse(u);
       setUser(parsedUser);
-      fetchData(parsedUser.id);
-      
-      const interval = setInterval(() => {
-        fetchData(parsedUser.id, false);
-      }, 3000); // Cập nhật mỗi 3s để chuyển học viên mượt mà hơn
-      return () => clearInterval(interval);
     }
   }, []);
 
-  const fetchData = async (examinerId: number, showLoading = true) => {
+  const fetchData = useCallback(async (examinerId: number, showError = true, manual = false) => {
+    if (manual) setIsRefreshing(true);
     try {
       const res = await axios.get(`${API_BASE_URL}/api/examiner/students?examinerId=${examinerId}`);
       setStudents(res.data);
+      setLastUpdated(new Date().toLocaleTimeString('vi-VN', { hour12: false }));
     } catch (e) {
       console.error(e);
-      if (showLoading) toast.error('Lỗi lấy danh sách học viên');
+      if (showError) toast.error('Lỗi lấy danh sách học viên');
+    } finally {
+      if (manual) setIsRefreshing(false);
     }
-  };
+  }, []);
+
+  useSmartPolling(
+    () => {
+      if (user?.id) return fetchData(user.id, false);
+    },
+    {
+      enabled: Boolean(user?.id) && !isModalOpen,
+      intervalMs: 4000,
+      fetchOnMount: true,
+      fetchOnFocus: true
+    }
+  );
 
   const handleStartExamClick = (student: any) => {
     let examToStart = student.currentExam;
@@ -203,7 +216,25 @@ const ExaminerDashboard = () => {
   return (
     <AdminLayout user={user}>
       <div className="card mb-4" style={{ borderRadius: '15px' }}>
-        <h3 className="mb-4" style={{ color: 'var(--primary)', fontWeight: 'bold' }}>Sát hạch (Giám khảo: {user?.name})</h3>
+        <div className="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-2">
+          <h3 className="mb-0" style={{ color: 'var(--primary)', fontWeight: 'bold' }}>Sát hạch (Giám khảo: {user?.name})</h3>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+            {lastUpdated && (
+              <span className="text-muted" style={{ fontSize: '0.82rem' }}>
+                Cập nhật: {lastUpdated}
+              </span>
+            )}
+            <button
+              className="btn btn-light btn-sm"
+              onClick={() => user?.id && fetchData(user.id, true, true)}
+              disabled={isRefreshing}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', border: '1px solid var(--border)' }}
+            >
+              <RefreshCw size={14} className={isRefreshing ? 'animate-spin' : ''} />
+              Làm mới
+            </button>
+          </div>
+        </div>
         
         <div className="row mb-4">
           <div className="col-md-12">

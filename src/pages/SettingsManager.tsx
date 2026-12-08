@@ -4,6 +4,7 @@ import toast from 'react-hot-toast';
 import AdminLayout from '../components/AdminLayout';
 import { API_BASE_URL } from '../config';
 import { Globe, Folder, Mail, Database, RefreshCw, Download, ArrowUpCircle } from 'lucide-react';
+import { clearSettingsCache } from '../utils/apiCache';
 
 const SettingsManager = () => {
   const [user, setUser] = useState<any>(null);
@@ -74,6 +75,7 @@ const SettingsManager = () => {
     try {
       // In a real app we'd save only the section, but here we can save all or filter
       await axios.post(`${API_BASE_URL}/api/manager/settings`, settings);
+      clearSettingsCache();
       toast.success(`Lưu cấu hình ${section} thành công!`);
     } catch (e) {
       toast.error(`Lỗi lưu cấu hình ${section}`);

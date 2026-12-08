@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useMemo, useCallback } from 'react';
 import axios from 'axios';
-import { Play, Car, CheckCircle, UserX, Scan } from 'lucide-react';
+import { Play, Car, CheckCircle, UserX, Scan, RefreshCw } from 'lucide-react';
 import { Html5Qrcode } from 'html5-qrcode';
 import toast from 'react-hot-toast';
 import Select from 'react-select';
@@ -9,6 +9,8 @@ import { toTitleCase, removeAccents } from '../utils/stringUtils';
 import { getLocalDateString, formatTimeDisplay } from '../utils/dateUtils';
 import { Pagination } from '../components/Pagination';
 import { API_BASE_URL } from '../config';
+import { useDebounce } from '../hooks/useDebounce';
+import { useSmartPolling } from '../hooks/useSmartPolling';
 
 import ConfirmModal from '../components/ConfirmModal';
 
@@ -30,26 +32,74 @@ const StationTesting = () => {
   const [confirmAction, setConfirmAction] = useState<{ isOpen: boolean, title: string, message: string, onConfirm: () => void } | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearchQuery = useDebounce(searchQuery, 200);
   const [filterStatus, setFilterStatus] = useState('ALL');
   const [filterDate, setFilterDate] = useState(() => getLocalDateString());
   const [currentPage, setCurrentPage] = useState(1);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState('');
   const itemsPerPage = 10;
 
-  const displayedTestTypes = testTypes.filter(tt => assignments.some((a: any) => a.testTypeId === tt.id));
+  const displayedTestTypes = useMemo(
+    () => testTypes.filter(tt => assignments.some((a: any) => a.testTypeId === tt.id)),
+    [testTypes, assignments]
+  );
 
   useEffect(() => {
     const u = localStorage.getItem('user');
     if (u) {
-      const parsedUser = JSON.parse(u);
-      setUser(parsedUser);
-      fetchData(parsedUser, filterDate);
-
-      const interval = setInterval(() => {
-        fetchData(parsedUser, filterDate);
-      }, 15000); // 15 seconds polling for near real-time updates
-      return () => clearInterval(interval);
+      setUser(JSON.parse(u));
     }
-  }, [filterDate]);
+    Promise.all([
+      axios.get(`${API_BASE_URL}/api/manager/vehicle-types`),
+      axios.get(`${API_BASE_URL}/api/manager/test-types`)
+    ])
+      .then(([vehiclesRes, testTypesRes]) => {
+        setVehicles(vehiclesRes.data.filter((v: any) => v.isActive));
+        setTestTypes(testTypesRes.data);
+      })
+      .catch(e => {
+        console.error(e);
+        toast.error('Lỗi lấy danh mục xe và trạm thi');
+      });
+  }, []);
+
+  const fetchStudentsData = useCallback(async (currentUser: any, date: string, showError = false, manual = false) => {
+    if (!currentUser?.id) return;
+    if (manual) setIsRefreshing(true);
+    try {
+      const queryDate = date ? date : 'ALL';
+      const studentsRes = await axios.get(
+        `${API_BASE_URL}/api/manager/station/students-v2?userId=${currentUser.id}&role=${currentUser.role}&date=${queryDate}`
+      );
+      setStudents(studentsRes.data.students || []);
+      setAssignments(studentsRes.data.assignments || []);
+      setLastUpdated(new Date().toLocaleTimeString('vi-VN', { hour12: false }));
+    } catch (e) {
+      console.error(e);
+      if (showError) toast.error('Lỗi lấy dữ liệu');
+    } finally {
+      if (manual) setIsRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (user?.id) {
+      fetchStudentsData(user, filterDate, true);
+    }
+  }, [user, filterDate, fetchStudentsData]);
+
+  useSmartPolling(
+    () => {
+      if (user?.id) return fetchStudentsData(user, filterDate, false);
+    },
+    {
+      enabled: Boolean(user?.id),
+      intervalMs: 12000,
+      fetchOnMount: false,
+      fetchOnFocus: true
+    }
+  );
 
   useEffect(() => {
     let html5QrCode: Html5Qrcode | null = null;
@@ -112,22 +162,7 @@ const StationTesting = () => {
     }
   }, [isScannerOpen]);
 
-  const fetchData = async (currentUser: any, date: string) => {
-    try {
-      const [studentsRes, vehiclesRes, testTypesRes] = await Promise.all([
-        axios.get(`${API_BASE_URL}/api/manager/station/students-v2?userId=${currentUser.id}&role=${currentUser.role}&date=${date}`),
-        axios.get(`${API_BASE_URL}/api/manager/vehicle-types`),
-        axios.get(`${API_BASE_URL}/api/manager/test-types`)
-      ]);
-      setStudents(studentsRes.data.students);
-      setAssignments(studentsRes.data.assignments);
-      setVehicles(vehiclesRes.data.filter((v: any) => v.isActive));
-      setTestTypes(testTypesRes.data);
-    } catch (e) {
-      console.error(e);
-      toast.error('Lỗi lấy dữ liệu');
-    }
-  };
+  // Static metadata and student data are fetched separately by fetchStudentsData.
 
   const openStartTestModal = (student: any) => {
     const studentAssignments = assignments.filter(a => 
@@ -395,84 +430,85 @@ const StationTesting = () => {
     setCurrentPage(1);
   };
 
-  const filteredStudents = students.filter(s => {
-    let match = true;
-    if (searchQuery) {
-      let q = searchQuery.trim();
-      if (q.includes('|')) {
-        q = q.split('|')[0].trim();
+  const filteredStudents = useMemo(() => {
+    return students.filter(s => {
+      let match = true;
+      if (debouncedSearchQuery) {
+        let q = debouncedSearchQuery.trim();
+        if (q.includes('|')) {
+          q = q.split('|')[0].trim();
+        }
+        q = q.toLowerCase();
+        const qNoAccent = removeAccents(q);
+        
+        const sName = s.name ? removeAccents(s.name.toLowerCase()) : '';
+        const sCccd = s.cccd ? String(s.cccd).toLowerCase() : '';
+        const sReg = s.registrationCode ? String(s.registrationCode).toLowerCase() : '';
+        
+        match = (sName.includes(qNoAccent) || sCccd.includes(q) || sReg.includes(q));
       }
-      q = q.toLowerCase();
-      const qNoAccent = removeAccents(q);
-      
-      const sName = s.name ? removeAccents(s.name.toLowerCase()) : '';
-      const sCccd = s.cccd ? String(s.cccd).toLowerCase() : '';
-      const sReg = s.registrationCode ? String(s.registrationCode).toLowerCase() : '';
-      
-      match = (sName.includes(qNoAccent) || sCccd.includes(q) || sReg.includes(q));
-    }
-    if (match && filterStatus !== 'ALL') {
-      const st = getStudentStatusText(s);
-      if (filterStatus === 'NOT_STARTED' && st !== 'Chưa thi') match = false;
-      if (filterStatus === 'IN_PROGRESS' && st !== 'Đang thi') match = false;
-      if (filterStatus === 'FINISHED' && st !== 'Đã kết thúc') match = false;
-      if (filterStatus === 'TRANSFERRED' && st !== 'Đã chuyển điểm') match = false;
-      if (filterStatus === 'COMPLETED' && st !== 'Hoàn thành bài thi') match = false;
-    }
-    return match;
-  }).sort((a, b) => {
-    const getWeight = (s: any) => {
-      const myAssignments = assignments.filter((assignment: any) => assignment.courseId === s.courseId || (assignment.course && assignment.course.name === s.courseName) || s.RetakeSession?.some((rs: any) => rs.targetCourseId === assignment.courseId));
-      if (myAssignments.length === 0) return 10;
-      
-      const myInProgressTr = s.testResults?.find((tr: any) => ['IN_PROGRESS', 'FINISHED', 'FAILED', 'PASSED'].includes(tr.status) && myAssignments.find(a => a.testType?.id === tr.testTypeId));
-      if (myInProgressTr) return 1; // "Kết thúc" button
-      
-      const readyToStartAssignments = myAssignments.filter(a => {
-        const tr = s.testResults?.find((t: any) => t.testTypeId === a.testType?.id);
-        return tr && tr.status === 'CONFIRMED';
-      });
-      if (readyToStartAssignments.length > 0) return 2; // "Bắt đầu thi" button
-      
-      const unconfirmedAssignments = myAssignments.filter(a => {
-        const tr = s.testResults?.find((t: any) => t.testTypeId === a.testType?.id);
-        const isFailedByScore = tr && ['FINISHED', 'TRANSFERRED'].includes(tr.status) && tr.totalScore < (a.testType?.passingScore ?? 80);
-        return !tr || ['Chưa thi', 'PENDING', 'FAILED', 'ABSENT'].includes(tr.status) || isFailedByScore;
-      });
-      if (unconfirmedAssignments.length > 0) return 3; // "Xác nhận thi" button
+      if (match && filterStatus !== 'ALL') {
+        const st = getStudentStatusText(s);
+        if (filterStatus === 'NOT_STARTED' && st !== 'Chưa thi') match = false;
+        if (filterStatus === 'IN_PROGRESS' && st !== 'Đang thi') match = false;
+        if (filterStatus === 'FINISHED' && st !== 'Đã kết thúc') match = false;
+        if (filterStatus === 'TRANSFERRED' && st !== 'Đã chuyển điểm') match = false;
+        if (filterStatus === 'COMPLETED' && st !== 'Hoàn thành bài thi') match = false;
+      }
+      return match;
+    }).sort((a, b) => {
+      const getWeight = (s: any) => {
+        const myAssignments = assignments.filter((assignment: any) => assignment.courseId === s.courseId || (assignment.course && assignment.course.name === s.courseName) || s.RetakeSession?.some((rs: any) => rs.targetCourseId === assignment.courseId));
+        if (myAssignments.length === 0) return 10;
+        
+        const myInProgressTr = s.testResults?.find((tr: any) => ['IN_PROGRESS', 'FINISHED', 'FAILED', 'PASSED'].includes(tr.status) && myAssignments.find(a => a.testType?.id === tr.testTypeId));
+        if (myInProgressTr) return 1; // "Kết thúc" button
+        
+        const readyToStartAssignments = myAssignments.filter(a => {
+          const tr = s.testResults?.find((t: any) => t.testTypeId === a.testType?.id);
+          return tr && tr.status === 'CONFIRMED';
+        });
+        if (readyToStartAssignments.length > 0) return 2; // "Bắt đầu thi" button
+        
+        const unconfirmedAssignments = myAssignments.filter(a => {
+          const tr = s.testResults?.find((t: any) => t.testTypeId === a.testType?.id);
+          const isFailedByScore = tr && ['FINISHED', 'TRANSFERRED'].includes(tr.status) && tr.totalScore < (a.testType?.passingScore ?? 80);
+          return !tr || ['Chưa thi', 'PENDING', 'FAILED', 'ABSENT'].includes(tr.status) || isFailedByScore;
+        });
+        if (unconfirmedAssignments.length > 0) return 3; // "Xác nhận thi" button
 
-      const isTestingElsewhere = s.testResults?.some((tr: any) => {
-        if (tr.status !== 'IN_PROGRESS') return false;
-        const matchingAssignment = myAssignments.find(a => a.testType?.id === tr.testTypeId);
-        if (matchingAssignment) return false;
-        // If there's another record for this same testTypeId that is already completed/transferred, it's a zombie record, not actively testing
-        const alreadyDone = s.testResults?.some((otherTr: any) => otherTr.testTypeId === tr.testTypeId && ['TRANSFERRED', 'PASSED', 'FAILED', 'FINISHED'].includes(otherTr.status));
-        return !alreadyDone;
-      });
-      if (isTestingElsewhere) return 4; // "Đang thi ở trạm khác" text
-      
-      const isConfirmed = myAssignments.some(a => {
-        const tr = s.testResults?.find((t: any) => t.testTypeId === a.testType?.id);
-        return tr && tr.status === 'CONFIRMED';
-      });
-      if (isConfirmed) return 5; // "Đã xác nhận" text
+        const isTestingElsewhere = s.testResults?.some((tr: any) => {
+          if (tr.status !== 'IN_PROGRESS') return false;
+          const matchingAssignment = myAssignments.find(a => a.testType?.id === tr.testTypeId);
+          if (matchingAssignment) return false;
+          const alreadyDone = s.testResults?.some((otherTr: any) => otherTr.testTypeId === tr.testTypeId && ['TRANSFERRED', 'PASSED', 'FAILED', 'FINISHED'].includes(otherTr.status));
+          return !alreadyDone;
+        });
+        if (isTestingElsewhere) return 4; // "Đang thi ở trạm khác" text
+        
+        const isConfirmed = myAssignments.some(a => {
+          const tr = s.testResults?.find((t: any) => t.testTypeId === a.testType?.id);
+          return tr && tr.status === 'CONFIRMED';
+        });
+        if (isConfirmed) return 5; // "Đã xác nhận" text
 
-      const hasFinished = myAssignments.some(a => {
-        const tr = s.testResults?.find((t: any) => t.testTypeId === a.testType?.id);
-        return tr && (tr.status === 'FINISHED' || tr.status === 'TRANSFERRED');
-      });
-      if (hasFinished) return 6; // "Đã chuyển điểm" text
-      
-      const hasAbsent = myAssignments.some(a => {
-        const tr = s.testResults?.find((t: any) => t.testTypeId === a.testType?.id);
-        return tr && tr.status === 'ABSENT';
-      });
-      if (hasAbsent) return 7; // "Vắng" text
+        const hasFinished = myAssignments.some(a => {
+          const tr = s.testResults?.find((t: any) => t.testTypeId === a.testType?.id);
+          return tr && (tr.status === 'FINISHED' || tr.status === 'TRANSFERRED');
+        });
+        if (hasFinished) return 6; // "Đã chuyển điểm" text
+        
+        const hasAbsent = myAssignments.some(a => {
+          const tr = s.testResults?.find((t: any) => t.testTypeId === a.testType?.id);
+          return tr && tr.status === 'ABSENT';
+        });
+        if (hasAbsent) return 7; // "Vắng" text
 
-      return 8;
-    };
-    return getWeight(a) - getWeight(b);
-  });
+        return 8;
+      };
+      return getWeight(a) - getWeight(b);
+    });
+  }, [students, assignments, debouncedSearchQuery, filterStatus, displayedTestTypes]);
 
   const totalPages = Math.ceil(filteredStudents.length / itemsPerPage);
   const paginatedStudents = filteredStudents.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
@@ -480,10 +516,26 @@ const StationTesting = () => {
   return (
     <AdminLayout user={user}>
       <div className="container">
-        <div className="flex justify-between items-center mb-4">
+        <div className="flex justify-between items-center mb-4" style={{ flexWrap: 'wrap', gap: '0.75rem' }}>
           <h2 style={{ margin: 0 }}>
             Danh sách Sát hạch {(user?.role === 'STATION_MANAGER' || user?.username === 'quantri') ? '(Trưởng trạm)' : (user?.role === 'EXAMINER' || user?.username === 'quantri') ? '(Giám khảo)' : ''}
           </h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+            {lastUpdated && (
+              <span className="text-muted" style={{ fontSize: '0.82rem' }}>
+                Cập nhật: {lastUpdated}
+              </span>
+            )}
+            <button
+              className="btn btn-light btn-sm"
+              onClick={() => user?.id && fetchStudentsData(user, filterDate, true, true)}
+              disabled={isRefreshing}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', border: '1px solid var(--border)' }}
+            >
+              <RefreshCw size={14} className={isRefreshing ? 'animate-spin' : ''} />
+              Làm mới
+            </button>
+          </div>
         </div>
         
         <div className="card" style={{ padding: '0' }}>
@@ -520,6 +572,18 @@ const StationTesting = () => {
                 onChange={(e) => { setFilterDate(e.target.value); setCurrentPage(1); }}
                 style={{ flex: 1 }}
               />
+              <button
+                type="button"
+                className="btn btn-light btn-sm"
+                onClick={() => {
+                  setFilterDate(prev => prev ? '' : getLocalDateString());
+                  setCurrentPage(1);
+                }}
+                style={{ whiteSpace: 'nowrap', border: '1px solid var(--border)' }}
+                title={filterDate ? 'Xem tất cả ngày phân công' : 'Lọc theo ngày hôm nay'}
+              >
+                {filterDate ? 'Tất cả ngày' : 'Hôm nay'}
+              </button>
             </div>
           </div>
           <div style={{ overflowX: 'auto' }}>
